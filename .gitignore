@@ -1,0 +1,6 @@
+.codex-attachments/
+__pycache__/
+*.egg-info/
+.venv/
+build/
+dist/
