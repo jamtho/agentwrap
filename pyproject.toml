@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentwrap"
+version = "0.1.0"
+description = "Foreground coding-agent sessions in Bubblewrap"
+requires-python = ">=3.11"
+
+[project.scripts]
+agentwrap = "agentwrap.cli:main"
+
+[tool.setuptools]
+packages = ["agentwrap"]
