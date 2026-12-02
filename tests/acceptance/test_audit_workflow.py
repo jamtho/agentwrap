@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -33,6 +34,125 @@ class AuditWorkflowTests(unittest.TestCase):
     def launch(self, argv):
         return subprocess.run(argv, env=self.env, cwd=self.home, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=15)
+
+    def checked(self, *args):
+        result = self.launch([*self.cli, *args])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_default_grants_and_filtered_host_preferences(self):
+        tool = self.bin / "codex"
+        tool.write_text("#!/bin/sh\npwd\n")
+        tool.chmod(0o700)
+        config = self.home / ".codex"
+        config.mkdir()
+        (config / "config.toml").write_text('model = "test-model"\nmodel_reasoning_effort = "high"\n'
+                                             '[mcp_servers.sensitive]\ncommand = "host-only"\n')
+        (config / "auth.json").write_text("private fixture")
+        self.assertEqual(self.checked("run", "codex", "--name", "empty").strip(), "/workspace")
+        self.checked("shell", "empty", "--", "sh", "-ec",
+                     'test "$HOME" = "$1"; test ! -e "$2"; test ! -e "$HOME/.codex/auth.json"; '
+                     'test -z "${ALL_PROXY+x}"; test -f "$CODEX_HOME/AGENTS.md"; '
+                     'if grep -q mcp_servers "$CODEX_HOME/config.toml"; then exit 1; fi; '
+                     'grep -q high "$CODEX_HOME/config.toml"',
+                     "sh", self.home, self.checkout)
+        (config / "config.toml").write_text('model = "later"')
+        self.checked("resume", "empty")
+        self.assertIn('test-model', (self.state / "empty/home/.codex/config.toml").read_text())
+
+    def test_same_path_grants_and_named_resume(self):
+        tool = self.bin / "claude"
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        tool.chmod(0o700)
+        ref = self.home / "reference"
+        ref.write_text("fixture")
+        args = ["run", "claude", "--name", "review", "--rw", self.checkout, "--ro", ref]
+        self.assertIn("--dangerously-skip-permissions", self.checked(*args))
+        self.checked("shell", "review", "--", "sh", "-ec",
+                     'test "$(cat "$1")" = fixture; if touch "$1"; then exit 1; fi; touch "$2/edit"; '
+                     'mkdir -p "$HOME/.claude/projects/project"; touch "$HOME/.claude/projects/project/turn.jsonl"',
+                     "sh", ref, self.checkout)
+        self.assertTrue((self.checkout / "edit").is_file())
+        self.assertIn("--continue", self.checked("resume", "review"))
+
+    def test_private_and_previous_version_homes(self):
+        self.checked("new", "hidden", "--private", "--", "touch", "/home/agent/note")
+        self.checked("new", "old", "--", "touch", "/home/agent/old-note")
+        path = self.state / "old/session.json"
+        current = json.loads(path.read_text())
+        legacy = {key: current[key] for key in ("id", "grants", "deny", "network", "services")}
+        path.write_text(json.dumps({**legacy, "version": 1}))
+        self.checked("resume", "old", "--", "test", "-f", "/home/agent/old-note")
+        self.checked("new", "reader", "--", "sh", "-ec", "test ! -e /agents/old; test ! -e /agents/hidden")
+
+    def test_service_grant_works_without_public_egress(self):
+        with socket.socket() as host:
+            host.bind(("127.0.0.1", 0))
+            host.listen()
+            host.settimeout(4)
+            host_port = str(host.getsockname()[1])
+
+            def reply():
+                with host.accept()[0] as client:
+                    client.recv(4096)
+                    client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+            worker = threading.Thread(target=reply, daemon=True)
+            worker.start()
+            try:
+                body = self.checked("new", "local", "--service", "fixture.internal", "127.0.0.1", host_port,
+                                    "--", "curl", "--max-time", "3", "-fsS", f"http://fixture.internal:{host_port}")
+            finally:
+                worker.join(5)
+            self.assertEqual(body, "ok")
+        status = self.checked("resume", "local", "--", "curl", "--max-time", "3", "-sS", "-o", "/dev/null",
+                              "-w", "%{http_code}", "http://example.org/")
+        self.assertEqual(status, "403")
+
+    def test_opencode_local_and_standalone_modes(self):
+        tool = self.bin / "opencode"
+        for help_text, field, expected in (("local CLI", "permission", False),
+                                            ("local CLI --standalone", "permissions", True)):
+            with self.subTest(help_text=help_text):
+                tool.write_text("#!/usr/bin/python3\nimport os, sys, json\n"
+                                f"if sys.argv[1:] == ['--help']: print({help_text!r})\n"
+                                "else: print(json.dumps([sys.argv[1:], json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])]))\n")
+                tool.chmod(0o700)
+                args, config = json.loads(self.checked("run", "opencode", "--name", "open", "--", "debug", "paths"))
+                self.assertEqual("--standalone" in args, expected)
+                self.assertIn(field, config)
+
+    def test_host_port_only_and_remapping(self):
+        with socket.socket() as host, socket.socket() as other:
+            host.bind(("127.0.0.1", 0))
+            host.listen(3)
+            host.settimeout(3)
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            port = host.getsockname()[1]
+            alt = other.getsockname()[1]
+            probe = ("import os,socket,sys; assert 'http_proxy' not in os.environ; "
+                     "s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),2); "
+                     "s.sendall(b'fixture'); s.shutdown(socket.SHUT_WR); s.recv(1); s.close()")
+            received = []
+            def receive():
+                with host.accept()[0] as client:
+                    received.append(client.recv(64))
+                    client.sendall(b'!')
+            for name, flag, local in (("normal", str(port), port), ("remap", f"{alt}:{port}", alt)):
+                worker = threading.Thread(target=receive, daemon=True)
+                worker.start()
+                try:
+                    self.checked("new", name, "--host-port", flag, "--", "python3", "-c", probe, str(local))
+                finally:
+                    worker.join(4)
+            self.assertEqual(received, [b"fixture", b"fixture"])
+            self.checked("resume", "normal", "--", "python3", "-c",
+                         "import socket,sys; s=socket.socket(); assert s.connect_ex(('127.0.0.1',int(sys.argv[1])))",
+                         str(alt))
+            other.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                other.accept()
 
     def test_run_audit_twice_then_remove_grant(self):
         # A harmless local executable records exactly what the adapter launched.
@@ -79,6 +199,8 @@ with (Path.home() / "launches.jsonl").open("a") as log:
         self.assertEqual(result.returncode, 0, result.stderr)
         home = self.state / "writer/home"
         with socket.socket(socket.AF_UNIX) as early, socket.socket(socket.AF_UNIX) as late:
+            os.mkfifo(home / "pipe")
+            (home / "shortcut").symlink_to(home / "note")
             early.bind(str(home / "early.sock"))
             early.listen()
             reader = subprocess.Popen(
@@ -116,4 +238,6 @@ else:
     raise AssertionError("peer note was writable")
 for name in ("early.sock", "late.sock"):
     assert not (peer / name).is_socket(), f"peer socket exposed: {name}"
+assert not (peer / "pipe").exists()
+assert not (peer / "shortcut").is_symlink()
 """

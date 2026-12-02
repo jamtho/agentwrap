@@ -68,19 +68,17 @@ class CodexSessionTests(unittest.TestCase):
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
-                grants = ["--rw", str(checkout), "--tool-dir", str(Path(codex).resolve().parent),
-                          "--deny-net", "0.0.0.0/0", "--deny-net", "::/0",
-                          "--service", "model.internal", "127.0.0.1", str(server.server_port)]
-                options = ["--json", "--skip-git-repo-check", "--yolo", "-m", "gpt-5.2",
+                launch = ["run", "codex", "--name", "audit", "--rw", ".", "--host-port", str(server.server_port)]
+                options = ["exec", "--json", "--skip-git-repo-check", "-m", "gpt-5.2",
                            "-c", 'model_provider="fixture"', "-c", 'model_providers.fixture.name="Fixture"',
                            "-c", 'model_providers.fixture.wire_api="responses"',
-                           "-c", f'model_providers.fixture.base_url="http://model.internal:{server.server_port}/v1"']
+                           "-c", f'model_providers.fixture.base_url="http://localhost:{server.server_port}/v1"']
 
-                def turn(launch, command, prompt):
+                def turn(prompt):
                     result = subprocess.run(
-                        [sys.executable, "-m", "agentwrap", *launch, "--", "codex", "exec",
-                         *command, *options, prompt],
-                        env={"PATH": os.defpath, "HOME": temp, "AGENTWRAP_STATE_DIR": str(state)},
+                        [sys.executable, "-m", "agentwrap", *launch, "--", *options, prompt], cwd=checkout,
+                        env={"PATH": f"{Path(codex).parent}:{os.defpath}", "HOME": temp,
+                             "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "AGENTWRAP_STATE_DIR": str(state)},
                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -90,9 +88,9 @@ class CodexSessionTests(unittest.TestCase):
                     self.assertEqual(len(threads), 1, events)
                     return threads[0]
 
-                first = turn(["new", "audit", *grants], [], "Make the fixture edit.")
+                first = turn("Make the fixture edit.")
                 self.assertEqual((checkout / "audit.txt").read_text(), "first edit\n")
-                second = turn(["resume", "audit"], ["resume", "--last"], "Continue the fixture conversation.")
+                second = turn("Continue the fixture conversation.")
                 self.assertEqual(first, second)
                 self.assertEqual(server.requests_served, len(server.script))
             finally:

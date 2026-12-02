@@ -7,12 +7,15 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import stat
 import sys
 import tempfile
+import uuid
 
-from . import proxy, session
+from . import peers, proxy, session
+from .family import FAMILIES
 
 BWRAP = "/usr/bin/bwrap"
 INSIDE = "/run/agentwrap"
@@ -20,23 +23,37 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="agentwrap")
+    cli = argparse.ArgumentParser(prog="agentwrap", description="Run coding agents in persistent Bubblewrap sandboxes.")
     commands = cli.add_subparsers(dest="action", required=True)
     new = commands.add_parser("new", help="create a session and run a command")
-    new.add_argument("--network", choices=("public", "offline"), default="public")
+    named = commands.add_parser("run", help="create or reopen an agent with matching grants",
+                                epilog="Pass native agent arguments after --. Example: "
+                                       "agentwrap run codex --name audit --rw . --network public")
+    named.add_argument("family", choices=FAMILIES)
+    named.add_argument("--name", dest="id", metavar="NAME", help="durable session name (generated if omitted)")
+    for flag in ("--ro", "--rw"):
+        named.add_argument(flag, action="append", default=[], metavar="PATH",
+                           help="grant this path at its host location (repeatable)")
     workspace = new.add_mutually_exclusive_group()
     workspace.add_argument("--rw", metavar="DIR", help="writable /workspace")
     workspace.add_argument("--ro", metavar="DIR", help="read-only /workspace")
-    new.add_argument("--mount-ro", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
-    new.add_argument("--mount-rw", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
     new.add_argument("--tool-dir", metavar="DIR", help="read-only tools on PATH at /opt/tools")
-    new.add_argument("--deny-net", action="append", default=[], metavar="CIDR")
-    new.add_argument("--service", nargs=3, action="append", default=[],
-                     metavar=("DNS.NAME", "IP", "PORT"),
-                     help="grant an exact internal TCP endpoint via a proxy alias")
-    resume = commands.add_parser("resume", help="run a fresh command in an existing session")
-    for cmd in (new, resume):
+    for cmd in (named, new):
+        cmd.add_argument("--mount-ro", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
+        cmd.add_argument("--mount-rw", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
+        cmd.add_argument("--network", choices=("public", "offline"), default="offline",
+                         help="public proxy access (default: offline)")
+        cmd.add_argument("--private", action="store_true", help="exclude this home from other sessions' views")
+        cmd.add_argument("--deny-net", action="append", default=[], metavar="CIDR")
+        cmd.add_argument("--service", nargs=3, action="append", default=[], metavar=("DNS.NAME", "IP", "PORT"),
+                         help="grant an exact internal TCP endpoint via a proxy alias")
+        cmd.add_argument("--host-port", action="append", default=[], metavar="PORT[:HOST_PORT]",
+                         help="forward sandbox loopback to host loopback (repeatable)")
+    resume = commands.add_parser("resume", help="reopen a saved session with its existing grants")
+    shell = commands.add_parser("shell", help="open a shell with a session's grants")
+    for cmd in (new, resume, shell):
         cmd.add_argument("id", metavar="NAME")
+    for cmd in (new, resume, named, shell):
         cmd.add_argument("--env", action="append", default=[], metavar="NAME",
                          help="grant a host environment variable for this invocation")
         cmd.add_argument("--secret", nargs=2, action="append", default=[], metavar=("NAME", "FILE"),
@@ -48,21 +65,41 @@ def parser():
 
 def new_policy(root, args):
     grants = []
-    if args.rw or args.ro:
-        grants.append(session.grant(args.rw or args.ro, "/workspace", bool(args.rw), root))
-    if args.tool_dir:
-        grants.append(session.grant(args.tool_dir, "/opt/tools", False, root))
+    family = getattr(args, "family", None)
+    home, cwd = "/home/agent", "/workspace"
+    if family:
+        home = str(Path.home().resolve())
+        for writable, paths in ((False, args.ro), (True, args.rw)):
+            for source in paths:
+                target = str(Path(source).expanduser().resolve(strict=True))
+                grants.append(session.grant(target, target, writable, root))
+                if Path.cwd().is_relative_to(target):
+                    cwd = str(Path.cwd())
+    else:
+        if args.rw or args.ro:
+            grants.append(session.grant(args.rw or args.ro, "/workspace", bool(args.rw), root))
+        if args.tool_dir:
+            grants.append(session.grant(args.tool_dir, "/opt/tools", False, root))
     for writable, mounts in ((False, args.mount_ro), (True, args.mount_rw)):
         for path, name in mounts:
+            session.validate_id(name)
             grants.append(session.grant(path, "/mnt/" + name, writable, root))
+    grants.sort(key=lambda g: g["target"])
+    ports = {}
+    for value in args.host_port:
+        local, _, dest = value.partition(":")
+        if local in ports:
+            raise ValueError(f"duplicate sandbox port: {local}")
+        ports[local] = int(dest if ":" in value else local)
     services = {}
     for alias, address, port in args.service:
         alias = alias.lower().rstrip(".")
         if alias in services:
             raise ValueError(f"duplicate service alias: {alias}")
         services[alias] = [str(ipaddress.ip_address(address)), int(port)]
-    return {"version": 1, "id": args.id, "network": args.network, "services": services,
-            "deny": [str(ipaddress.ip_network(x)) for x in args.deny_net], "grants": grants}
+    return {"version": 2, "id": args.id, "network": args.network, "services": services,
+            "ports": ports, "private": args.private, "family": family, "home": home, "cwd": cwd,
+            "deny": sorted({str(ipaddress.ip_network(x)) for x in args.deny_net}), "grants": grants}
 
 
 def inherited(names):
@@ -74,7 +111,53 @@ def inherited(names):
     return result
 
 
-def sandbox(stack, directory, policy, sock, env, secrets, command):
+def prepare_home_mount(home, relative, directory):
+    # The session lock excludes another sandbox writer during mount setup.
+    # Check every component of the backing home before bwrap uses it.
+    with ExitStack() as stack:
+        parent = stack.enter_context(session.directory_fd(home))
+        for index, name in enumerate(relative.parts):
+            want_dir = directory or index + 1 < len(relative.parts)
+            if want_dir:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            else:
+                try:
+                    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+                except FileExistsError:
+                    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            if not want_dir and not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"unsafe mount point in session home: {relative}")
+            parent = fd
+
+
+def mount_agent(stack, args, fds, family):
+    executable = shutil.which(family)
+    if not executable and family == "opencode":
+        executable = shutil.which("opencode", path=str(Path.home() / ".opencode/bin"))
+    if not executable:
+        raise ValueError(f"standalone {family} executable not found on host PATH")
+    binary = Path(executable).resolve(strict=True)
+    files = {family: binary}
+    if family == "codex":
+        for name in ("codex-exec-server", "codex-code-mode-host"):
+            path = binary.with_name(name)
+            if path.is_file():
+                files[name] = path
+    for name, path in files.items():
+        fd = session.open_path(path)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"invalid executable: {path}")
+        fds.append(fd)
+        args.extend(["--ro-bind-fd", str(fd), f"/opt/agentwrap-bin/{name}"])
+
+
+def sandbox(stack, directory, policy, sockets, env, secrets, command, family):
     args = [BWRAP, "--unshare-all", "--unshare-user", "--die-with-parent", "--cap-drop", "ALL",
             "--hostname", "agentwrap", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
     fds = []
@@ -95,22 +178,28 @@ def sandbox(stack, directory, policy, sock, env, secrets, command):
             args.extend(["--symlink", f"usr/{name}", f"/{name}"])
 
     uid, gid = os.getuid(), os.getgid()
-    data("/etc/passwd", f"agent:x:{uid}:{gid}:Agent:/home/agent:/bin/bash\n")
+    home = policy.get("home", "/home/agent")
+    data("/etc/passwd", f"agent:x:{uid}:{gid}:Agent:{home}:/bin/bash\n")
     data("/etc/group", f"agent:x:{gid}:\n")
     data("/etc/hosts", "127.0.0.1 localhost agentwrap\n::1 localhost\n")
     data("/etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
     data(f"{INSIDE}/env.json", json.dumps(env))
+    data(f"{INSIDE}/launch.json", json.dumps(family))
     for name, fd in secrets.items():
         fds.append(fd)
         args.extend(["--perms", "0400", "--ro-bind-data", str(fd), f"/run/secrets/{name}"])
     certs = "/etc/ssl/certs/ca-certificates.crt"
     args.extend(["--ro-bind", certs, certs])
-    for name in ("inside.py", "relay.py"):
+    for name in ("inside.py", "relay.py", "family.py"):
         args.extend(["--ro-bind", str(session.PACKAGE / name), f"{INSIDE}/{name}"])
-    if sock is not None:
-        args.extend(["--ro-bind", str(sock), f"{INSIDE}/public.sock"])
-
-    own = {"home": "/home/agent", "artifacts": "/artifacts"}
+    for sock in sockets:
+        args.extend(["--ro-bind", str(sock), f"{INSIDE}/{sock.name}"])
+    if policy.get("family"):
+        mount_agent(stack, args, fds, policy["family"])
+    if policy["version"] == 2:
+        view = stack.enter_context(peers.view(directory.parent, directory.name))
+        args.extend(["--ro-bind", str(view), "/agents"])
+    own = {"home": home, "artifacts": "/artifacts"}
     if not any(g["target"] == "/workspace" for g in policy["grants"]):
         own["work"] = "/workspace"
     for src, dst in own.items():
@@ -120,12 +209,15 @@ def sandbox(stack, directory, policy, sock, env, secrets, command):
         args.extend(["--bind-fd", str(fd), dst])
     for g in policy["grants"]:
         fd = stack.enter_context(session.pinned_grant(g))
+        target = Path(g["target"])
+        if target.is_relative_to(home):
+            prepare_home_mount(directory / "home", target.relative_to(home), stat.S_ISDIR(os.fstat(fd).st_mode))
         fds.append(fd)
         args.extend(["--bind-fd" if g["writable"] else "--ro-bind-fd", str(fd), g["target"]])
     interactive = all(os.isatty(fd) for fd in (0, 1, 2))
     if not interactive:
         args.append("--new-session")
-    args.extend(["--remount-ro", "/", "--chdir", "/workspace", "--",
+    args.extend(["--remount-ro", "/", "--chdir", policy.get("cwd", "/workspace"), "--",
                  "/usr/bin/python3", "-IS", f"{INSIDE}/inside.py", *command])
     if interactive:
         # script owns the host terminal and relays to a new controlling PTY.
@@ -135,20 +227,34 @@ def sandbox(stack, directory, policy, sock, env, secrets, command):
     return args, fds
 
 
-async def run(root, policy, env, secrets, command):
-    runtime_env = {"PATH": "/opt/tools:/usr/bin:/bin", "HOME": "/home/agent",
+async def run(root, policy, env, secrets, command, family):
+    home = policy.get("home", "/home/agent")
+    runtime_env = {"PATH": "/opt/agentwrap-bin:/opt/tools:/usr/bin:/bin", "HOME": home,
                    "USER": "agent", "LOGNAME": "agent", "LANG": "C.UTF-8", "SHELL": "/bin/sh",
                    "TERM": os.environ.get("TERM", "xterm-256color"),
-                   "CODEX_HOME": "/home/agent/.codex"}
+                   "CODEX_HOME": home + "/.codex"}
     with ExitStack() as stack:
-        sock = None
-        if policy["network"] == "public":
-            temp = stack.enter_context(tempfile.TemporaryDirectory(prefix="agentwrap-", dir="/tmp"))
-            sock = Path(temp) / "public.sock"
-            server = await proxy.listen(sock, tuple(map(ipaddress.ip_network, policy["deny"])),
-                                        policy["services"])
-            stack.callback(server.close)
-        args, fds = sandbox(stack, root / policy["id"], policy, sock, env, secrets, command)
+        try:
+            stack.enter_context(session.directory_lock(root / policy["id"], wait=False))
+        except BlockingIOError:
+            raise ValueError(f"session {policy['id']} is already running") from None
+        sockets = []
+        public = policy["network"] == "public"
+        ports = policy.get("ports", {})
+        if public or policy["services"] or ports:
+            temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="agentwrap-", dir="/tmp")))
+            if public or policy["services"]:
+                sock = temp / "public.sock"
+                server = await proxy.listen(sock, tuple(map(ipaddress.ip_network, policy["deny"])),
+                                            policy["services"], public=public)
+                stack.callback(server.close)
+                sockets.append(sock)
+            for local, port in ports.items():
+                sock = temp / f"port-{local}.sock"
+                server = await proxy.forward_port(sock, port)
+                stack.callback(server.close)
+                sockets.append(sock)
+        args, fds = sandbox(stack, root / policy["id"], policy, sockets, env, secrets, command, family)
         child = await asyncio.create_subprocess_exec(*args, env=runtime_env, pass_fds=fds)
         task = asyncio.current_task()
         loop = asyncio.get_running_loop()
@@ -178,16 +284,17 @@ def main():
     sep = raw.index("--") if "--" in raw else len(raw)
     args = cli.parse_args(raw[:sep])
     command = raw[sep + 1:]
-    if sep != len(raw) and (not command or args.action not in ("new", "resume")):
-        cli.error("expected a command after -- for new or resume")
+    if sep != len(raw) and args.action not in ("new", "run", "resume", "shell"):
+        cli.error("expected arguments after -- for this launch")
     root = session.state_root()
     try:
         if args.action == "list":
             if root.exists():
-                session.private_dir(root)
-                for path in sorted(root.iterdir()):
-                    if session.NAME.fullmatch(path.name) and path.is_dir():
-                        print(session.read(root, path.name)["id"])
+                for saved in session.sessions(root):
+                    label = saved["id"]
+                    if saved.get("family"):
+                        label += f"\t{saved['family']}\t{saved['cwd']}"
+                    print(label)
             return 0
         if args.action == "show":
             print(json.dumps(session.read(root, args.id), indent=2))
@@ -205,12 +312,18 @@ def main():
                 fd = os.open(f"/proc/self/fd/{source}", os.O_RDONLY)
                 stack.callback(os.close, fd)
                 secrets[name] = fd
-            if args.action == "new":
+            if args.action in ("new", "run"):
+                if not args.id:
+                    args.id = f"{args.family}-{uuid.uuid4().hex[:12]}"
+                    print(f"agentwrap session: {args.id}", file=sys.stderr)
                 policy = new_policy(root, args)
-                session.create(root, policy)
+                session.create(root, policy, reuse=args.action == "run")
             else:
                 policy = session.read(root, args.id)
-            return asyncio.run(run(root, policy, env, secrets, command or ["/bin/bash"]))
+            family = None if args.action == "shell" else policy.get("family")
+            if not family and not command:
+                command = ["/bin/bash"]
+            return asyncio.run(run(root, policy, env, secrets, command, family))
     except (OSError, ValueError, RecursionError) as error:
         print(f"agentwrap: {error}", file=sys.stderr)
         return 1

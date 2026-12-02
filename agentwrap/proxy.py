@@ -64,7 +64,7 @@ async def socks_target(reader, writer):
     return (host, port), b"", b"\x05\x00\x00\x01" + bytes(6)
 
 
-async def listen(path, excluded, services):
+async def listen(path, excluded, services, public=True):
     capacity = asyncio.Semaphore(64)
 
     async def client(reader, writer):
@@ -89,8 +89,10 @@ async def listen(path, excluded, services):
                         if port != granted_port:
                             raise ValueError("port outside service grant")
                         remote = await asyncio.open_connection(address, granted_port)
-                    else:
+                    elif public:
                         remote = await connect_public(host, port, excluded)
+                    else:
+                        raise ValueError("destination outside service grants")
                     remote[1].write(preamble)
                     writer.write(reply)
                     connected = True
@@ -105,3 +107,22 @@ async def listen(path, excluded, services):
                 remote[1].close()
 
     return await asyncio.start_unix_server(client, path=path, limit=16384)
+
+
+async def forward_port(path, port):
+    async def client(reader, writer):
+        remote = None
+        try:
+            try:
+                remote = await asyncio.open_connection("127.0.0.1", port)
+            except ConnectionRefusedError:
+                remote = await asyncio.open_connection("::1", port)
+            await relay((reader, writer), remote)
+        except (OSError, EOFError, ExceptionGroup):
+            pass
+        finally:
+            writer.close()
+            if remote:
+                remote[1].close()
+
+    return await asyncio.start_unix_server(client, path=path)

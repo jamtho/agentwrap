@@ -1,79 +1,108 @@
 # agentwrap
 
-Run a coding agent in a foreground Bubblewrap sandbox with a private, persistent home. Select a workspace, run the usual agent command, and reopen the same files and native conversation history later. An existing host tmux pane works as the terminal.
+Run Codex, Claude Code or OpenCode in a foreground Bubblewrap sandbox. Give the agent a private, persistent home, explicit access to files and network services, and read-only access to the files in other shared sessions.
 
-## Quick start
+## Install and launch
 
-The first target is merged-/usr Ubuntu Linux with Python 3.11+, Bubblewrap 0.9+, iproute2, util-linux and the system CA bundle. The host must permit unprivileged Bubblewrap sandboxes. From this checkout, install the CLI with `uv tool install .`, or run `python3 -m agentwrap` directly.
-
-```sh
-agentwrap new scratch -- bash
-# Inside the sandbox:
-git clone https://github.com/pypa/sampleproject.git
-exit
-
-agentwrap resume scratch -- ls /workspace
-agentwrap list
-agentwrap show scratch
-```
-
-For a real checkout and a user-installed Codex binary, grant the project and the directory containing the tool executables explicitly. Substitute the path to your checkout.
+The tested host is merged-/usr Ubuntu 24.04 with Python 3.11+, Bubblewrap 0.9+, iproute2, util-linux and the system CA bundle. It must allow unprivileged Bubblewrap launches. Install the agent's standalone executable on your host PATH. OpenCode's usual `~/.opencode/bin` location also works.
 
 ```sh
-tools=$(dirname "$(readlink -f "$(command -v codex)")")
-agentwrap new fix-tests --rw ~/src/my-project --tool-dir "$tools" -- codex
-agentwrap resume fix-tests -- codex resume
+uv tool install .
+cd ~/src/my-project
+agentwrap run codex --name audit --rw . --network public
 ```
 
-`new` and `resume` open Bash when you omit the command. Pass command arguments after `--`. The process exit status passes through to the caller. Interactive mode gets a fresh controlling PTY, with terminal resizing and job control. Pipe or SDK callers keep their original stdio streams.
+Run the same command again to continue the most recent native conversation in that session. Codex receives `--yolo` inside Bubblewrap. Agentwrap sets up the outer boundary before running the family executable. Only the executable and, for Codex, its known companion binaries are mounted automatically. A launcher installed from this checkout can also be invoked as `python3 -m agentwrap`.
+
+Save this host-side script as `~/.local/bin/run-audit` and make it executable.
+
+```sh
+#!/bin/sh
+set -eu
+cd "$HOME/src/my-project"
+exec agentwrap run codex --name audit --rw . --network public -- "$@"
+```
+
+Keep the script outside any directory the agent can write. For a local model, replace `--network public` with `--host-port 11434`, or grant both when the task needs them.
+
+If the provider needs authentication, add the credential grant to each launch. For example, with an exported `ANTHROPIC_API_KEY`, run `agentwrap run claude --name review --ro . --network public --env ANTHROPIC_API_KEY`. Agentwrap leaves the host's login files in place. A file passed with `--secret NAME FILE` is available to the agent at `/run/secrets/NAME`.
+
+## Sessions and commands
+
+| Command | Behavior |
+| --- | --- |
+| `agentwrap run codex` | Generate a session name, print it on stderr and start Codex in a private workspace. |
+| `agentwrap run claude --name review --ro .` | Create or reopen a Claude Code session with read-only access to this checkout. |
+| `agentwrap resume audit` | Use the saved family, working directory and grants. Reacquire invocation-specific credentials as needed. |
+| `agentwrap shell audit` | Inspect that session from Bash. For a noninteractive check, use e.g. `agentwrap shell audit -- pwd`. |
+| `agentwrap list` / `agentwrap show audit` | List saved sessions or inspect one host-side policy, including file access, network and privacy. |
+
+A named `run` compares the family, working directory, privacy setting and grants on every invocation. Reordering grants is fine. Adding or removing one, changing its access mode, or replacing its source inode stops the launch and reports the difference. Use a new name for a different policy. Only one invocation at a time can use a session.
+
+Arguments after `--` on a named run or resume go to the agent. For example, `agentwrap run codex --name audit --rw . --network public -- exec "summarize the tests"` uses Codex's noninteractive CLI. Put native subcommands first after the separator. An existing host tmux pane supplies detach/reattach. Interactive launches get a fresh controlling PTY with resize and job control. Pipeline and SDK callers keep their stdio streams and process exit status.
+
+### Files and native state
+
+- **Default access.** A bare run sees the read-only system runtime, family executable, private home, writable session workspace and artifacts, private temporary directory and the peer view. Host checkouts and external networking require explicit grants.
+- **Host paths.** Repeat `--ro PATH` and `--rw PATH` for directories or regular files. Each appears at its canonical absolute host path. Launching from a granted directory preserves the working directory. Otherwise the agent starts in its session-owned `/workspace`. A writable checkout is the actual checkout, including any scripts or hooks later run on the host. Overlapping mount targets are rejected.
+- **Alternative destinations.** `--mount-ro SOURCE NAME` and `--mount-rw SOURCE NAME` mount at `/mnt/NAME`. For example, add `--mount-ro "$HOME/.codex/sessions" earlier-codex` for read-only access to existing host conversations. Ordinary explicit directory grants include their contents, including nested mounts and filesystem sockets. The socket filtering described below applies to the automatic peer view.
+- **Durable state.** `~/agents/NAME/` contains the host-owned `session.json`, private `home/`, `work/` and `artifacts/`. Set `AGENTWRAP_STATE_DIR` to choose another private root. In a family session, `$HOME` has the same absolute pathname as the host user's home, backed by that session's own `home/`. Native agent history persists there. `/artifacts` persists and `/tmp` is fresh each launch.
+- **Source identity.** External grants are pinned by file descriptor for mount setup and checked against the saved device and inode on resume. The launcher installation, state root, control filesystems and reserved sandbox paths are protected. Install a non-editable copy of agentwrap to work on its source checkout.
+
+### Agent families
+
+| Family | Launch and preferences |
+| --- | --- |
+| Codex | Starts with `--yolo`. Reopens the latest native conversation when the private home contains a rollout. An `exec` invocation uses native `exec resume --last` on return. On creation, copies only the model, reasoning effort, reasoning summary and verbosity strings from the host Codex config. |
+| Claude Code | Starts with `--dangerously-skip-permissions` and continues a prior conversation when the private home contains conversation records. Copies the model and effort settings from the host's `settings.json` on creation. |
+| OpenCode | Starts in the sandbox and requests a private server on CLI versions that advertise `--standalone`. Older versions run locally inside the private namespaces. Uses an allow policy by default and continues the most recent session on an ordinary return. Copies model names from the host's plain `opencode.json` on creation. |
+
+Each family has startup instructions describing peer files and host-managed credentials. Sessions own their native config after creation. Host authentication, hooks, external tool configuration and project trust settings are outside the preference import. For an agent with several native threads, use its own session selection options to choose a specific one.
 
 ## Network access
 
-**Public is the default.** Each session has a private network namespace with loopback. A proxy inside that namespace relays to one per-launch Unix socket. The host end accepts HTTP, HTTPS CONNECT and SOCKS5 CONNECT for TCP ports. Git over HTTPS, curl, pip and proxy-aware model clients can use public destinations without a domain allowlist. Command-line clients receive the usual proxy environment variables, including `ALL_PROXY` with remote DNS. Loopback remains usable for a session's own dev server.
-
-The host proxy resolves absolute names with the host resolver and checks numeric addresses before connecting. It denies private, loopback, shared (including Tailscale IPv4), link-local, multicast and IPv6 transition addresses. On this first Linux backend a public connection requires a physical interface and a gateway on the main default route. A more-specific route in any routing table, including local interface addresses, connected networks and Tailscale routes, disqualifies the destination. The proxy also excludes gateway addresses, binds the outbound socket to the checked interface, connects to the checked IP, and rechecks the route before forwarding application data. Unsupported host routing configurations fail closed.
-
-Use `--deny-net CIDR` on creation for site-specific protected ranges, including publicly numbered services behind upstream NAT or a router that the host sees only through its default gateway. Internet peers see the host's public source IP. A public service that trusts that IP needs an explicit deny or a separate egress identity. The address and route checks describe the first hop the proxy dials.
-
-- **Offline** creates a namespace with just the session's loopback and no proxy. Use `agentwrap new review --network offline --ro ~/src/project -- bash`.
-- **One internal service** can be granted by exact DNS name, numeric destination and TCP port. For example, `--service model.internal 127.0.0.1 8080` lets a proxy-aware client use `http://model.internal:8080`. Use the service's real DNS name for HTTPS certificate verification. Each such grant is saved in the session policy.
-- **Protocol coverage** is proxy-aware TCP. A client using SOCKS5 should ask the proxy to resolve names (`socks5h`). Programs that ignore proxies cannot directly dial the public internet. UDP, QUIC, raw IP, inbound port publishing and transparent networking are outside this first implementation.
-
-## Files and credentials
-
-| Option | Effect |
+| Grant | What the agent can reach |
 | --- | --- |
-| `--rw DIR` or `--ro DIR` | Bind an existing directory at `/workspace`. By default each session owns a new writable workspace. |
-| `--mount-ro SOURCE NAME` or `--mount-rw SOURCE NAME` | Mount a file or directory at `/mnt/NAME`. Repeat for more resources. |
-| `--tool-dir DIR` | Add a read-only `/opt/tools` at the front of the sandbox PATH. |
-| `--env NAME` | Pass one host environment variable for this invocation. |
-| `--secret NAME FILE` | Supply a read-only file at `/run/secrets/NAME` for this invocation. |
+| No network flags | Its own loopback. A dev server started inside belongs to that session. |
+| `--host-port 11434` | Connecting directly to sandbox `localhost:11434` reaches host loopback port 11434. Works with raw TCP clients and requires no proxy support. |
+| `--host-port 18001:801` | Sandbox localhost port 18001 forwards to host loopback port 801. Use this form when the kernel restricts binding the desired port inside the sandbox. |
+| `--service model.internal 127.0.0.1 8080` | A proxy-aware client may use `http://model.internal:8080`. The host proxy dials that one numeric address and port. Use the real DNS name for HTTPS certificate validation. |
+| `--network public` | Public HTTP, HTTPS CONNECT and SOCKS5 TCP through the filtered proxy. Git over HTTPS, curl, pip and proxy-aware API clients work. |
 
-`~/agents/NAME/` holds the host-side `session.json`, private `home/`, `work/` and `artifacts/`. Set `AGENTWRAP_STATE_DIR` to change the session root. The home appears at `/home/agent` and artifacts at `/artifacts`. Each launch gets a fresh `/tmp`. The manifest and the parent session directory stay on the host. A failed command leaves the durable session available for inspection and resume.
+Port and named service grants are repeatable and work independently of public internet access. A grant covers the service on that port, including any administrative API it exposes. Port forwarding reserves the specified sandbox port before launching the agent. Listeners bind to sandbox IPv4 loopback and to IPv6 loopback when available. The host relay tries IPv4 loopback first, then IPv6 on connection refusal. No listener is published on the host network. This host restricts new sandbox listeners below port 1024, so use the explicit high-to-low mapping there.
 
-Resume reuses the saved grants. External mount sources are pinned with file descriptors during launch and checked against the saved device and inode on resume. Create a new session to change the policy or use a replaced source. Check the contents of every granted directory. A checkout can include credentials, nested mounts or live filesystem sockets. Such a socket can confer access to its host service even through a read-only mount. A writable checkout can also change scripts or hooks that you later run on the host.
+Public mode sets the usual HTTP and HTTPS proxy variables and `ALL_PROXY` with remote DNS. The host proxy resolves absolute names with the host resolver and checks numeric addresses before connecting. It excludes private, loopback, shared (including Tailscale IPv4), link-local, multicast and IPv6 transition addresses. It requires a physical interface and a gateway on the main default route. A more-specific route in any routing table disqualifies the destination, including local interface addresses, connected networks and Tailscale routes. The proxy also excludes gateway addresses, binds to the checked interface, connects to the checked numeric address, and rechecks the route before forwarding application data. Unsupported host routing configurations fail closed.
 
-Supply credentials again on each invocation. The launcher passes them by file descriptor into the sandbox and keeps their values out of the manifest and launcher command line. The agent can use and save any credential you grant. Service-side scopes and expiry still apply.
+Add `--deny-net CIDR` for site-specific protected ranges behind upstream NAT or a router that the host sees only through its default gateway. Internet peers see the host's public source IP. Publicly reachable services that trust that IP need an explicit deny or a separate egress identity. Public access covers proxy-aware TCP. UDP, QUIC and transparent public routing are unsupported.
 
-## Harness checks
+## Peer homes and credentials
 
-On Ubuntu 24.04 with Bubblewrap 0.9, Codex 0.172.0 retained a native conversation across two launches against a local test provider. Its app-server also completed the stdio initialization and thread-list requests. Its default nested Bubblewrap tool executor encountered a namespace permission error on this host. In a separate fixture run, explicitly selecting Codex's `-s danger-full-access` inside the outer agentwrap sandbox allowed the edit and resume to complete. That setting delegates filesystem isolation to agentwrap for the run and gives the harness access to all of the session's grants. The launcher passes the harness arguments you supply. OpenCode and native remote-control workflows still need end-to-end testing.
+Every newly created session publishes its home to other sessions for this user by default. In the reader's sandbox, `/agents/audit/home` contains the regular files and directories from the shared `audit` home. Use `--private` at creation to exclude a home from other readers. That session can still read shared peers. Peer manifests, workspaces, artifacts and invocation-specific secret mounts stay outside the view.
+
+The launcher builds a **file-only view at launch**. It pins each source inode before checking its type, skips nested mounts, symlinks, sockets, FIFOs and devices, then mounts the result read-only. Files on the same filesystem normally use hard links, so in-place updates to a log remain visible. Additions, replacements and newly created sessions appear on the reader's next launch. Filesystems that cannot hard-link a readable regular file use a copy. Removing the original name does not withdraw it from an already running reader. Temporary views are cleaned up on exit. A later launch reaps abandoned views after an abrupt termination.
+
+The host should issue and rotate credentials. Supply them again on each invocation with `--env VARIABLE` or `--secret NAME FILE`. The first passes a single host environment variable. The second copies a regular file into a read-only mount at `/run/secrets/NAME`. Secret values stay out of the manifest and launcher arguments. The agent can use and save the values. A saved token or credential written into a shared home can be read by peers with the token's service-side authority. Use a private session for workloads whose files need confidentiality.
+
+## Generic commands and earlier sessions
+
+`agentwrap new NAME --rw DIR -- COMMAND` still creates a generic sandbox and mounts that directory at `/workspace`. Its private home appears at `/home/agent`. Use `--tool-dir DIR` to add explicit tools at `/opt/tools`. Generic `resume NAME -- COMMAND` continues to execute raw argv. Newly created generic sessions also default to offline and support peer sharing, named services and port forwarding.
+
+Version 1 manifests retain their saved mounts, network setting and home layout on resume. Their homes stay private because they were created before peer sharing existed.
 
 ## Verification
 
+Run the default suite, including the project-script and socket-filtering acceptance tests.
+
 ```sh
 python3 -m unittest discover -s tests -v
+```
+
+Run it with live GitHub and PyPI traffic and the standalone Codex integration enabled.
+
+```sh
 AGENTWRAP_LIVE_TESTS=1 AGENTWRAP_CODEX_TESTS=1 python3 -m unittest discover -s tests -v
 ```
 
-The live test clones a small public GitHub repository, installs a pinned PyPI package, and checks both after resume. Local tests cover private state, mount grants, credential lifetime, concurrent creation, network policy, an explicit service grant, plain stdio and tmux terminal behavior.
+The Codex test runs the same named command twice against a scripted local model through a host-port grant. It verifies an actual tool edit on disk and the same native thread ID across launches. The live network test clones a public GitHub repository and installs a pinned PyPI package. The acceptance subset can also be run with `python3 -m unittest discover -s tests/acceptance -v`.
 
-The Codex test requires the standalone CLI on PATH. It uses a disposable checkout, a private Codex home, and a scripted local model endpoint. It verifies a real tool edit on disk and compares the native thread ID across two launches. No model account is required.
-
-The proposed CLI and peer-home view have a separate acceptance suite.
-
-```sh
-python3 -m unittest discover -s tests/acceptance -v
-```
-
-These tests currently fail because the prototype lacks `run` and the peer-home mount. One runs a host-side project script twice, removes its writable grant, and checks that the agent was never started a third time. The other starts a reader between the creation of two disposable peer sockets. It requires the peer note to be readable, the note to reject writes, and both sockets to be excluded.
+Codex 0.172.0, Claude Code 2.1.274 and OpenCode 1.17.9 were each checked with two launches against disposable local provider fixtures. All three kept their native conversation ID.

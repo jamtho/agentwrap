@@ -136,7 +136,7 @@ class LauncherTests(unittest.TestCase):
                     client.recv(4096)
                     client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             # Denied attempts must never reach the host listener.
-            self.cli("new", "restricted", "--service", "fixture.internal", "127.0.0.1", port,
+            self.cli("new", "restricted", "--network", "public", "--service", "fixture.internal", "127.0.0.1", port,
                      "--deny-net", "8.8.8.0/24", "--", "python3", "-c", DENIALS, port)
             service.setblocking(False)
             with self.assertRaises(BlockingIOError):
@@ -183,7 +183,7 @@ class LauncherTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("AGENTWRAP_LIVE_TESTS") == "1", "uses public GitHub and PyPI")
     def test_public_git_and_pip(self):
-        self.cli("new", "live", "--", "git", "clone", "-q", "--depth", "1",
+        self.cli("new", "live", "--network", "public", "--", "git", "clone", "-q", "--depth", "1",
                  "https://github.com/pypa/sampleproject.git", "repo")
         self.cli("resume", "live", "--", "python3", "-m", "pip", "--disable-pip-version-check",
                  "install", "--no-deps", "--target", "deps", "idna==3.10")
