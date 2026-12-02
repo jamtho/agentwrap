@@ -142,19 +142,36 @@ def mount_agent(stack, args, fds, family):
     if not executable:
         raise ValueError(f"standalone {family} executable not found on host PATH")
     binary = Path(executable).resolve(strict=True)
+    bindir = Path("/opt/agentwrap-bin")
+    release = binary.parent.parent
+    packaged = (family == "codex" and binary.parent.name == "bin"
+                and (release / "codex-package.json").is_file())
+    target = bindir / "codex-package/bin" if packaged else bindir
     files = {family: binary}
     if family == "codex":
         for name in ("codex-exec-server", "codex-code-mode-host"):
             path = binary.with_name(name)
             if path.is_file():
                 files[name] = path
-    for name, path in files.items():
+    mounts = [(path, target / name, False) for name, path in files.items()]
+    if packaged:
+        # Codex locates its daemon distribution relative to the real executable.
+        # Reconstruct the package from its program files inside the sandbox.
+        mounts.append((release / "codex-package.json", target.parent / "codex-package.json", False))
+        for name in ("codex-path", "codex-resources"):
+            if (release / name).is_dir():
+                mounts.append((release / name, target.parent / name, True))
+    for path, dest, directory in mounts:
         fd = session.open_path(path)
         stack.callback(os.close, fd)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"invalid executable: {path}")
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+            raise ValueError(f"invalid agent package entry: {path}")
         fds.append(fd)
-        args.extend(["--ro-bind-fd", str(fd), f"/opt/agentwrap-bin/{name}"])
+        args.extend(["--ro-bind-fd", str(fd), str(dest)])
+    if packaged:
+        for name in files:
+            args.extend(["--symlink", str(target / name), str(bindir / name)])
 
 
 def sandbox(stack, directory, policy, sockets, env, secrets, command, family):

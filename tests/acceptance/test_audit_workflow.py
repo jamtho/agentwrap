@@ -60,6 +60,26 @@ class AuditWorkflowTests(unittest.TestCase):
         self.checked("resume", "empty")
         self.assertIn('test-model', (self.state / "empty/home/.codex/config.toml").read_text())
 
+    def test_codex_package_and_remote_command_after_first_thread(self):
+        release = self.home / "release"
+        binary = release / "bin/codex"
+        binary.parent.mkdir(parents=True)
+        binary.write_text('#!/bin/sh\nreadlink -f "$0"\nprintf "%s\\n" "$@"\n')
+        binary.chmod(0o700)
+        (self.bin / "codex").symlink_to(binary)
+        (release / "codex-package.json").write_text("{}")
+        for folder in ("codex-resources", "codex-path"):
+            (release / folder).mkdir()
+        (release / "unrelated").touch()
+        exe = self.checked("run", "codex", "--name", "phone").splitlines()[0]
+        self.checked("shell", "phone", "--", "sh", "-ec",
+                     'cd "$(dirname "$1")/.."; test -f codex-package.json; test -d codex-path; '
+                     'test -d codex-resources; test ! -e unrelated; '
+                     'mkdir -p "$CODEX_HOME/sessions/2026/12/02"; touch "$CODEX_HOME/sessions/2026/12/02/rollout-1.jsonl"',
+                     "sh", exe)
+        args = self.checked("resume", "phone", "--", "remote-control", "pair").splitlines()
+        self.assertEqual(args[1:], ["--yolo", "remote-control", "pair"])
+
     def test_same_path_grants_and_named_resume(self):
         tool = self.bin / "claude"
         tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')

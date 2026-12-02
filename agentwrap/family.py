@@ -25,7 +25,7 @@ def agent_command(family, arguments, home):
                 if arguments[1:2] not in (["resume"], ["review"]):
                     return [*prefix, "exec", "resume", "--last", *arguments[1:]]
             elif not arguments or arguments[0] not in {
-                "resume", "fork", "review", "login", "logout", "app-server", "exec-server",
+                "resume", "fork", "review", "login", "logout", "app-server", "exec-server", "remote-control",
                 "mcp", "mcp-server", "features", "sandbox", "apply", "debug", "completion",
                 "cloud", "app", "update", "doctor", "help",
             }:

@@ -12,7 +12,7 @@ cd ~/src/my-project
 agentwrap run codex --name audit --rw . --network public
 ```
 
-Run the same command again to continue the most recent native conversation in that session. Codex receives `--yolo` inside Bubblewrap. Agentwrap sets up the outer boundary before running the family executable. Only the executable and, for Codex, its known companion binaries are mounted automatically. A launcher installed from this checkout can also be invoked as `python3 -m agentwrap`.
+Run the same command again to continue the most recent native conversation in that session. Codex receives `--yolo` inside Bubblewrap. Agentwrap mounts the family executable read-only. For a standalone Codex release it also mounts the package manifest, companion binaries and packaged resources, so Codex can start its background server inside the sandbox. A launcher installed from this checkout can also be invoked as `python3 -m agentwrap`.
 
 Save this host-side script as `~/.local/bin/run-audit` and make it executable.
 
@@ -77,7 +77,7 @@ On later visits, use `agentwrap resume inkling --env OPENROUTER_API_KEY`. Only t
 A terminal client can SSH to the host and attach to the tmux session containing agentwrap. Native phone interfaces have separate requirements.
 
 - Claude Code Remote Control uses outbound HTTPS and requires a full claude.ai subscription login. Enable it with `/remote-control` inside the running session. Create the session with `--private` if it will save a login in its home. [Claude Remote Control](https://code.claude.com/docs/en/remote-control)
-- A wrapped Codex has its own Codex home, thread history and remote-control state. A phone already paired with the host may need to pair with the sandbox separately. The installed Linux CLI exposes experimental remote control. [Codex remote connections](https://learn.chatgpt.com/docs/remote-connections)
+- A wrapped Codex has its own Codex home, thread history and remote-control state. In a running session signed in with ChatGPT, open `/rc`, choose **Enable**, then **Add device** for a short-lived pairing code. Keep the session running while using the phone. Codex 0.172.0 on Linux issued a pairing code through the public proxy with no host-port grant. A phone already paired with the host may need to pair with the sandbox separately. [Codex remote connections](https://learn.chatgpt.com/docs/remote-connections)
 - OpenCode 1.17.9 can serve a web UI inside the sandbox. Its loopback listener is unreachable from the host, and `--host-port` forwards in the opposite direction. Newer OpenCode versions require the shared service for native pairing. [OpenCode CLI](https://opencode.ai/docs/cli)
 
 ## Network access
