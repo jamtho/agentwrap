@@ -63,7 +63,17 @@ On Ubuntu 24.04 with Bubblewrap 0.9, Codex 0.172.0 retained a native conversatio
 
 ```sh
 python3 -m unittest discover -s tests -v
-AGENTWRAP_LIVE_TESTS=1 python3 -m unittest discover -s tests -v
+AGENTWRAP_LIVE_TESTS=1 AGENTWRAP_CODEX_TESTS=1 python3 -m unittest discover -s tests -v
 ```
 
 The live test clones a small public GitHub repository, installs a pinned PyPI package, and checks both after resume. Local tests cover private state, mount grants, credential lifetime, concurrent creation, network policy, an explicit service grant, plain stdio and tmux terminal behavior.
+
+The Codex test requires the standalone CLI on PATH. It uses a disposable checkout, a private Codex home, and a scripted local model endpoint. It verifies a real tool edit on disk and compares the native thread ID across two launches. No model account is required.
+
+The proposed CLI and peer-home view have a separate acceptance suite.
+
+```sh
+python3 -m unittest discover -s tests/acceptance -v
+```
+
+These tests currently fail because the prototype lacks `run` and the peer-home mount. One runs a host-side project script twice, removes its writable grant, and checks that the agent was never started a third time. The other starts a reader between the creation of two disposable peer sockets. It requires the peer note to be readable, the note to reject writes, and both sockets to be excluded.
