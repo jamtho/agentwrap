@@ -59,6 +59,27 @@ Arguments after `--` on a named run or resume go to the agent. For example, `age
 
 Each family has startup instructions describing peer files and host-managed credentials. Sessions own their native config after creation. Host authentication, hooks, external tool configuration and project trust settings are outside the preference import. For an agent with several native threads, use its own session selection options to choose a specific one.
 
+### OpenCode with OpenRouter
+
+Export `OPENROUTER_API_KEY` from your host credential store. On OpenCode 1.17.9, refresh the model catalog once in the new session, then select Inkling 2 Mini.
+
+```sh
+agentwrap run opencode --name inkling --rw . --network public \
+  --env OPENROUTER_API_KEY -- models openrouter --refresh
+agentwrap resume inkling --env OPENROUTER_API_KEY \
+  -- --model openrouter/thinkingmachines/inkling-2-mini
+```
+
+On later visits, use `agentwrap resume inkling --env OPENROUTER_API_KEY`. Only the variable name needs to appear in the host launch script. [OpenCode provider guide](https://opencode.ai/docs/providers) · [Inkling 2 Mini on OpenRouter](https://openrouter.ai/thinkingmachines/inkling-2-mini)
+
+### Access from a phone
+
+A terminal client can SSH to the host and attach to the tmux session containing agentwrap. Native phone interfaces have separate requirements.
+
+- Claude Code Remote Control uses outbound HTTPS and requires a full claude.ai subscription login. Enable it with `/remote-control` inside the running session. Create the session with `--private` if it will save a login in its home. [Claude Remote Control](https://code.claude.com/docs/en/remote-control)
+- A wrapped Codex has its own Codex home, thread history and remote-control state. A phone already paired with the host may need to pair with the sandbox separately. The installed Linux CLI exposes experimental remote control. [Codex remote connections](https://learn.chatgpt.com/docs/remote-connections)
+- OpenCode 1.17.9 can serve a web UI inside the sandbox. Its loopback listener is unreachable from the host, and `--host-port` forwards in the opposite direction. Newer OpenCode versions require the shared service for native pairing. [OpenCode CLI](https://opencode.ai/docs/cli)
+
 ## Network access
 
 | Grant | What the agent can reach |
