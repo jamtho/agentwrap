@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import ipaddress
 import json
 import os
@@ -31,14 +31,27 @@ def parser():
                                        "agentwrap run codex --name audit --rw . --network public")
     named.add_argument("family", choices=FAMILIES)
     named.add_argument("--name", dest="id", metavar="NAME", help="durable session name (generated if omitted)")
+    hub = commands.add_parser("hub", help="manage one paired Codex host with separate project executors")
+    actions = hub.add_subparsers(dest="hub_action", required=True)
+    actions.add_parser("login", help="sign in to ChatGPT in the hub’s private home")
+    serve = actions.add_parser("serve", help="run the shared Codex host in the foreground")
+    serve.add_argument("--auth-file", type=Path, help="grant a ChatGPT Codex auth.json to the coordinator")
+    project = actions.add_parser("open", help="create or reopen a project chat with matching grants")
+    project.add_argument("id", metavar="NAME")
+    project.set_defaults(family="codex")
+    project.add_argument("--prompt", help="opening message for a new chat (default: a brief greeting)")
+    listing = actions.add_parser("list", help="show project chats and their routing status")
+    listing.add_argument("--json", action="store_true", help="print machine-readable project status")
+    actions.add_parser("pair", help="enable phone access and request a pairing code")
     for flag in ("--ro", "--rw"):
-        named.add_argument(flag, action="append", default=[], metavar="PATH",
-                           help="grant this path at its host location (repeatable)")
+        for cmd in (named, project):
+            cmd.add_argument(flag, action="append", default=[], metavar="PATH",
+                             help="grant this path at its host location (repeatable)")
     workspace = new.add_mutually_exclusive_group()
     workspace.add_argument("--rw", metavar="DIR", help="writable /workspace")
     workspace.add_argument("--ro", metavar="DIR", help="read-only /workspace")
     new.add_argument("--tool-dir", metavar="DIR", help="read-only tools on PATH at /opt/tools")
-    for cmd in (named, new):
+    for cmd in (named, new, project):
         cmd.add_argument("--mount-ro", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
         cmd.add_argument("--mount-rw", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
         cmd.add_argument("--network", choices=("public", "offline"), default="offline",
@@ -174,7 +187,8 @@ def mount_agent(stack, args, fds, family):
             args.extend(["--symlink", str(target / name), str(bindir / name)])
 
 
-def sandbox(stack, directory, policy, sockets, env, secrets, command, family):
+def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
+            interactive=None, peer_view=True, home_files=None):
     args = [BWRAP, "--unshare-all", "--unshare-user", "--die-with-parent", "--cap-drop", "ALL",
             "--hostname", "agentwrap", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
     fds = []
@@ -213,7 +227,7 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family):
         args.extend(["--ro-bind", str(sock), f"{INSIDE}/{sock.name}"])
     if policy.get("family"):
         mount_agent(stack, args, fds, policy["family"])
-    if policy["version"] == 2:
+    if policy["version"] == 2 and peer_view:
         view = stack.enter_context(peers.view(directory.parent, directory.name))
         args.extend(["--ro-bind", str(view), "/agents"])
     own = {"home": home, "artifacts": "/artifacts"}
@@ -231,7 +245,11 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family):
             prepare_home_mount(directory / "home", target.relative_to(home), stat.S_ISDIR(os.fstat(fd).st_mode))
         fds.append(fd)
         args.extend(["--bind-fd" if g["writable"] else "--ro-bind-fd", str(fd), g["target"]])
-    interactive = all(os.isatty(fd) for fd in (0, 1, 2))
+    for relative, content in (home_files or {}).items():
+        prepare_home_mount(directory / "home", Path(relative), False)
+        data(f"{home}/{relative}", content)
+    if interactive is None:
+        interactive = all(os.isatty(fd) for fd in (0, 1, 2))
     if not interactive:
         args.append("--new-session")
     args.extend(["--remount-ro", "/", "--chdir", policy.get("cwd", "/workspace"), "--",
@@ -244,7 +262,9 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family):
     return args, fds
 
 
-async def run(root, policy, env, secrets, command, family):
+@asynccontextmanager
+async def process(root, policy, env, secrets, command, family, *, extra_sockets=(),
+                  interactive=None, peer_view=True, home_files=None, **stdio):
     home = policy.get("home", "/home/agent")
     runtime_env = {"PATH": "/opt/agentwrap-bin:/opt/tools:/usr/bin:/bin", "HOME": home,
                    "USER": "agent", "LOGNAME": "agent", "LANG": "C.UTF-8", "SHELL": "/bin/sh",
@@ -255,7 +275,7 @@ async def run(root, policy, env, secrets, command, family):
             stack.enter_context(session.directory_lock(root / policy["id"], wait=False))
         except BlockingIOError:
             raise ValueError(f"session {policy['id']} is already running") from None
-        sockets = []
+        sockets = list(extra_sockets)
         public = policy["network"] == "public"
         ports = policy.get("ports", {})
         if public or policy["services"] or ports:
@@ -271,19 +291,11 @@ async def run(root, policy, env, secrets, command, family):
                 server = await proxy.forward_port(sock, port)
                 stack.callback(server.close)
                 sockets.append(sock)
-        args, fds = sandbox(stack, root / policy["id"], policy, sockets, env, secrets, command, family)
-        child = await asyncio.create_subprocess_exec(*args, env=runtime_env, pass_fds=fds)
-        task = asyncio.current_task()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            loop.add_signal_handler(sig, task.cancel, sig)
-            stack.callback(loop.remove_signal_handler, sig)
+        args, fds = sandbox(stack, root / policy["id"], policy, sockets, env, secrets, command, family,
+                            interactive=interactive, peer_view=peer_view, home_files=home_files)
+        child = await asyncio.create_subprocess_exec(*args, env=runtime_env, pass_fds=fds, **stdio)
         try:
-            status = await child.wait()
-        except asyncio.CancelledError as exc:
-            if not exc.args:
-                raise
-            status = -int(exc.args[0])
+            yield child
         finally:
             if child.returncode is None:
                 child.terminate()
@@ -292,7 +304,23 @@ async def run(root, policy, env, secrets, command, family):
                 except TimeoutError:
                     child.kill()
                     await child.wait()
-        return status if status >= 0 else 128 - status
+
+
+async def run(root, policy, env, secrets, command, family, **sandbox_options):
+    async with process(root, policy, env, secrets, command, family, **sandbox_options) as child:
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        with ExitStack() as stack:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                loop.add_signal_handler(sig, task.cancel, sig)
+                stack.callback(loop.remove_signal_handler, sig)
+            try:
+                status = await child.wait()
+            except asyncio.CancelledError as exc:
+                if not exc.args:
+                    raise
+                status = -int(exc.args[0])
+    return status if status >= 0 else 128 - status
 
 
 def main():
@@ -305,6 +333,9 @@ def main():
         cli.error("expected arguments after -- for this launch")
     root = session.state_root()
     try:
+        if args.action == "hub":
+            from . import hub
+            return asyncio.run(hub.command(root, args))
         if args.action == "list":
             if root.exists():
                 for saved in session.sessions(root):

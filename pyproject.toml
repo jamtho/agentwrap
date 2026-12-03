@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentwrap"
-version = "0.2.0"
+version = "0.3.0"
 description = "Foreground coding-agent sessions in Bubblewrap"
 requires-python = ">=3.11"
+dependencies = ["websockets>=14,<17"]
 
 [project.scripts]
 agentwrap = "agentwrap.cli:main"

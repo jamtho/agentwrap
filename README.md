@@ -80,7 +80,32 @@ A terminal client can SSH to the host and attach to the tmux session containing 
 - Each named Codex session has its own Codex home, thread history and remote-control registration. In a running session signed in with ChatGPT, open `/rc`, choose **Enable**, then **Add device** for a short-lived pairing code. Keep the session running while using the phone. On Android, two simultaneously paired named sessions appeared as two hosts, both labeled `agentwrap`. [Codex remote connections](https://learn.chatgpt.com/docs/remote-connections)
 - OpenCode 1.17.9 can serve a web UI inside the sandbox. Its loopback listener is unreachable from the host, and `--host-port` forwards in the opposite direction. Newer OpenCode versions require the shared service for native pairing. [OpenCode CLI](https://opencode.ai/docs/cli)
 
-**One pairing for multiple sandboxes is experimental.** In a trial with Codex 0.172.0, one paired server listed two chats, each assigned to a separate Bubblewrap executor through the experimental app-server API. Shell commands and patch edits reached the assigned project, and the other project's directory was inaccessible. Reconnecting a client preserved the assignment while the chat remained loaded. After Codex unloaded an idle chat, resuming it by ID lost the assignment. Keeping a client subscribed held the chat open for the test. A production launcher would need to restore and verify each assignment before allowing tool use after unload or restart. [Codex app-server lifecycle](https://learn.chatgpt.com/docs/app-server)
+### One Codex host on your phone
+
+The experimental `agentwrap hub` gives you one paired Codex host and one named chat per project. You can add projects while it runs. The coordinator handles ChatGPT, pairing and conversations. Each project's shell and patch tools run in a separate Bubblewrap worker with that project's grants. This mode uses experimental app-server APIs tested with the standalone Codex 0.172.0 package and its matching `codex-exec-server` executable.
+
+From the installed launcher, sign in once with ChatGPT and keep the hub running in a terminal or tmux pane.
+
+```sh
+agentwrap hub login
+agentwrap hub serve
+```
+
+In another terminal, generate a code and enter it where you added the device during the trial. A code is short-lived. Run `hub pair` again if it expires.
+
+```sh
+agentwrap hub pair
+cd ~/src/my-project
+agentwrap hub open audit --rw . --network public
+agentwrap hub list
+```
+
+Open **audit** under the paired **agentwrap** entry on your phone. The first open sends a brief greeting request because Codex omits empty chats from its native thread list. Use `--prompt "Review the failing tests"` to supply your own first message. Running the same command again returns the existing thread ID and sends no new message. A host-side project script can simply change directory and run that command. Use `hub open` for each chat that needs project access. A new chat created directly on the phone starts without a project assignment.
+
+- **Access.** `hub open` accepts the same file, peer-home privacy, public network and host-service grants as `run codex`. The hub has its own public proxy connection. A worker defaults to offline even while its chat uses ChatGPT. Workers do not receive the hub's login. Per-invocation `--env` and `--secret` are available on foreground launches.
+- **Authentication.** `hub login` uses Codex device authorization and stores refreshable credentials in the hub's private home. Stop the hub before signing in again. For a short run you can also use `agentwrap hub serve --auth-file "$HOME/.codex/auth.json"` with an existing ChatGPT login. This mounts a read-only snapshot for that launch. Restart with fresh credentials if it expires.
+- **Recovery.** Restart `hub serve` with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or use a new name to grant its replacement.
+- **Storage and trust.** The hub stores Codex conversations and pairing in `~/agents/.hub/home/.codex`. Its host-side routing database lives at `~/agents/.hub/projects.sqlite`. Back up the entire state root to retain both the conversations and their assignments. Workers have the ordinary named-session homes and peer views. The coordinator has no project or peer mounts and no local/default Codex executor. Pair only devices that you trust to operate your project chats. Earlier independently paired sessions and the Amber/Blue trial each belong to the Codex installation that created them.
 
 ## Network access
 
@@ -126,6 +151,8 @@ Run it with live GitHub and PyPI traffic and the standalone Codex integration en
 AGENTWRAP_LIVE_TESTS=1 AGENTWRAP_CODEX_TESTS=1 python3 -m unittest discover -s tests -v
 ```
 
-The Codex test runs the same named command twice against a scripted local model through a host-port grant. It verifies an actual tool edit on disk and the same native thread ID across launches. The live network test clones a public GitHub repository and installs a pinned PyPI package. The acceptance subset can also be run with `python3 -m unittest discover -s tests/acceptance -v`.
+The shared-hub tests exercise native phone pairing against a local test service, native thread discovery, shell and patch routing, an actual idle unload, a coordinator restart and a replaced project directory. Install the project dependencies into the Python environment running those tests.
+
+The foreground Codex test runs the same named command twice against a scripted local model through a host-port grant. It verifies an actual tool edit on disk and the same native thread ID across launches. The live network test clones a public GitHub repository and installs a pinned PyPI package. The acceptance subset can also be run with `python3 -m unittest discover -s tests/acceptance -v`.
 
 Codex 0.172.0, Claude Code 2.1.274 and OpenCode 1.17.9 were each checked with two launches against disposable local provider fixtures. All three kept their native conversation ID.
