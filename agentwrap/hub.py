@@ -41,6 +41,28 @@ def setup(root):
     return base
 
 
+def native_socket_dir():
+    return f"/tmp/codex-daemon-{os.getuid()}"
+
+
+def migrate_pairing(base):
+    # Codex 0.172 keys stdio enrollments by client name. Multi-client servers
+    # use the empty key. Retain the old row and any newer enrollment.
+    path = base / "home/.codex/state_5.sqlite"
+    if not path.is_file():
+        return
+    with closing(sqlite3.connect(path)) as db, db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='remote_control_enrollments'").fetchone():
+            db.execute("""
+                INSERT OR IGNORE INTO remote_control_enrollments
+                    (websocket_url, account_id, app_server_client_name, server_id, environment_id,
+                     server_name, updated_at, remote_control_enabled)
+                SELECT websocket_url, account_id, '', server_id, environment_id, server_name,
+                       updated_at, remote_control_enabled
+                  FROM remote_control_enrollments WHERE app_server_client_name='agentwrap'
+            """)
+
+
 def coordinator_policy(network="public", ports=None):
     return {"id": ".hub", "version": 2, "family": "codex", "network": network, "ports": ports or {},
             "private": True, "grants": [], "deny": [], "services": {}, "home": "/home/agent", "cwd": "/workspace"}
@@ -299,11 +321,29 @@ async def running(root, auth=None, *, network="public", ports=None):
         files = {".codex/environments.toml": NO_LOCAL}
         if auth:
             files[".codex/auth.json"] = auth_contents(auth)
-        proc = await stack.enter_async_context(cli.process(root, coordinator_policy(network, ports),
-                     {"CODEX_EXEC_SERVER_URL": "none"}, {},
-                     ["codex", "app-server", "--listen", "stdio://"], None, interactive=False, peer_view=False,
-                     extra_sockets=[bridge], home_files=files, stdin=PIPE, stdout=PIPE, limit=LIMIT))
-        projects.rpc = CodexRPC(proc, projects.notify)
+        # Codex places the real Unix socket in its reserved, executor-local
+        # directory. Only the coordinator and disposable terminal clients see it.
+        transport = base / "transport"
+        transport.mkdir(mode=0o700, exist_ok=True)
+        session.private_dir(transport)
+        inside = native_socket_dir()
+        migrate_pairing(base)
+        proc = await stack.enter_async_context(cli.process(
+            root, coordinator_policy(network, ports), {"CODEX_EXEC_SERVER_URL": "none"}, {},
+            ["codex", "app-server", "--listen", f"unix://{inside}/app.sock"], None,
+            interactive=False, peer_view=False, extra_sockets=[bridge], home_files=files,
+            internal_mounts=[(transport, inside, True)], stdin=asyncio.subprocess.DEVNULL))
+        async with asyncio.timeout(25):
+            while proc.returncode is None:
+                try:
+                    socket = await native_connection(base)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    await asyncio.sleep(.05)
+            else:
+                raise ValueError(f"Codex app server exited with status {proc.returncode}")
+        stack.push_async_callback(socket.close)
+        projects.rpc = CodexRPC(proc, socket, projects.notify)
         reader = asyncio.create_task(projects.rpc.read())
 
         async def cancel(task):
@@ -356,11 +396,41 @@ async def command(root, args):
         policy = cli.new_policy(root, args)
         session.create(root, policy, reuse=True)
         req.update(name=args.id, prompt=args.prompt)
-    try:
+    result = await request(root, req)
+    if args.hub_action == "pair":
+        print(f"Enter this code on your phone: {result}")
+    elif args.hub_action == "open":
+        print(result)
+    elif args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        for row in result:
+            fields = [row["name"], row["status"], row["thread"] or "-"]
+            if row["error"]:
+                fields.append(row["error"])
+            print("\t".join(fields))
+    return 0
+
+
+
+async def request(root, req):
+    from . import service
+
+    async def streams():
         with session.directory_fd(root / ".hub") as fd:
-            r, w = await asyncio.open_unix_connection(f"/proc/self/fd/{fd}/control.sock", limit=LIMIT)
+            return await asyncio.open_unix_connection(f"/proc/self/fd/{fd}/control.sock", limit=LIMIT)
+
+    try:
+        r, w = await streams()
     except (FileNotFoundError, ConnectionRefusedError):
-        raise ValueError("start agentwrap hub serve first") from None
+        await asyncio.to_thread(service.ensure, root, "codex")
+        async with asyncio.timeout(60):
+            while True:
+                try:
+                    r, w = await streams()
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    await asyncio.sleep(.1)
     try:
         w.write((json.dumps(req) + "\n").encode())
         await w.drain()
@@ -373,16 +443,79 @@ async def command(root, args):
         await w.wait_closed()
     if "error" in reply:
         raise ValueError(reply["error"])
-    if args.hub_action == "pair":
-        print(f"Enter this code on your phone: {reply['result']}")
-    elif args.hub_action == "open":
-        print(reply["result"])
-    elif args.json:
-        print(json.dumps(reply["result"], indent=2))
-    else:
-        for row in reply["result"]:
-            fields = [row["name"], row["status"], row["thread"] or "-"]
-            if row["error"]:
-                fields.append(row["error"])
-            print("\t".join(fields))
-    return 0
+    return reply["result"]
+
+
+async def native_connection(base):
+    from websockets.asyncio.client import unix_connect
+    target = Path(os.readlink(base / "transport/app.sock"))
+    if str(target.parent) != native_socket_dir():
+        raise ValueError("unexpected native Codex socket location")
+    fd = session.open_path(base / "transport" / target.name)
+    try:
+        return await unix_connect(f"/proc/self/fd/{fd}", max_size=LIMIT)
+    finally:
+        os.close(fd)
+
+
+async def terminal_bridge(client, base, thread, policy):
+    from websockets.exceptions import ConnectionClosed
+    try:
+        async with await native_connection(base) as server:
+            async def requests():
+                async for frame in client:
+                    message = json.loads(frame)
+                    method = message.get("method")
+                    params = message.get("params") or {}
+                    if (method in ("thread/start", "thread/fork") or
+                            ("threadId" in params and params["threadId"] != thread)):
+                        await client.send(json.dumps({"id": message["id"], "error": {"code": -32602,
+                                              "message": "Open another session with agentwrap run"}}))
+                        continue
+                    if method in ("turn/start", "thread/settings/update", "thread/resume"):
+                        if params.get("threadId") != thread:
+                            raise ValueError("missing managed thread ID")
+                        # Native TUIs can send a cwd on every turn, which selects
+                        # the default (disabled) executor unless made explicit.
+                        params.pop("cwd", None)
+                        if method != "thread/resume":
+                            params["environments"] = [{"environmentId": digest(policy), "cwd": policy["cwd"]}]
+                        frame = json.dumps(message)
+                    await server.send(frame)
+
+            async def responses():
+                async for frame in server:
+                    await client.send(frame)
+
+            tasks = [asyncio.create_task(requests()), asyncio.create_task(responses())]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    except ConnectionClosed:
+        pass
+
+
+async def terminal(root, policy):
+    thread = await request(root, {"action": "open", "name": policy["id"]})
+    # The TUI can issue privileged operator RPCs, so do not mount its endpoint
+    # or store its configuration in any project-controlled sandbox.
+    with tempfile.TemporaryDirectory(prefix="agentwrap-terminal-") as temp:
+        path = Path(temp)
+        for directory in ("work", "home", "artifacts"):
+            (path / directory).mkdir(mode=0o700)
+        (path / "home/.codex").mkdir(mode=0o700)
+        client = coordinator_policy("offline")
+        client["id"] = path.name
+        from websockets.asyncio.server import unix_serve
+        gateway = path / "port-17847.sock"
+        async def bridge(socket):
+            await terminal_bridge(socket, root / ".hub", thread, policy)
+        async with unix_serve(bridge, str(gateway), max_size=LIMIT):
+            return await cli.run(path.parent, client, {}, {},
+                                 ["codex", "--remote", "ws://127.0.0.1:17847", "resume", thread], None,
+                                 peer_view=False, extra_sockets=[gateway])

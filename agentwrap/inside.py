@@ -97,6 +97,9 @@ def main():
         os.environ.update(json.load(source))
     with open("/run/agentwrap/launch.json") as source:
         family = json.load(source)
+    if Path("/run/agentwrap/live").is_dir():
+        from live_shell import serve
+        serve()
     argv = sys.argv[1:]
     try:
         if family:

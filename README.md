@@ -12,7 +12,7 @@ cd ~/src/my-project
 agentwrap run codex --name audit --rw . --network public
 ```
 
-Run the same command again to continue the most recent native conversation in that session. Codex receives `--yolo` inside Bubblewrap. Agentwrap mounts the family executable read-only. For a standalone Codex release it also mounts the package manifest, companion binaries and packaged resources, so Codex can start its background server inside the sandbox. A launcher installed from this checkout can also be invoked as `python3 -m agentwrap`.
+In a terminal this command opens or creates a named hub chat and attaches the native Codex TUI. Run it again to return to the same conversation on the terminal and phone. An omitted name is printed on stderr as the family followed by 12 random hexadecimal characters (for example `codex-7c41e2f90a6b`). Codex receives `--yolo` inside Bubblewrap. Agentwrap mounts the family executable read-only. For a standalone Codex release it also mounts the package manifest, companion binaries and packaged resources, so Codex can start its background server inside the sandbox. A launcher installed from this checkout can also be invoked as `python3 -m agentwrap`.
 
 Save this host-side script as `~/.local/bin/run-audit` and make it executable.
 
@@ -37,7 +37,9 @@ If the provider needs authentication, add the credential grant to each launch. F
 | `agentwrap shell audit` | Inspect that session from Bash. For a noninteractive check, use e.g. `agentwrap shell audit -- pwd`. |
 | `agentwrap list` / `agentwrap show audit` | List saved sessions or inspect one host-side policy, including file access, network and privacy. |
 
-A named `run` compares the family, working directory, privacy setting and grants on every invocation. Reordering grants is fine. Adding or removing one, changing its access mode, or replacing its source inode stops the launch and reports the difference. Use a new name for a different policy. Only one invocation at a time can use a session.
+A named `run` compares the family, working directory, privacy setting and grants on every invocation. Reordering grants is fine. Adding or removing one, changing its access mode, or replacing its source inode stops the launch and reports the difference. Use a new name for a different policy. One sandbox owns each active session. `agentwrap shell NAME` opens Bash in that sandbox, sharing its mounts, network and temporary files. With no agent running it starts a shell under the saved policy. An attached shell uses the existing credentials and supports commands after `--`.
+
+Noninteractive Codex invocations, explicitly granted invocation credentials, native arguments after `--`, and existing standalone conversation histories use the direct foreground launcher. Use `--foreground` to request it explicitly.
 
 Arguments after `--` on a named run or resume go to the agent. For example, `agentwrap run codex --name audit --rw . --network public -- exec "summarize the tests"` uses Codex's noninteractive CLI. Put native subcommands first after the separator. An existing host tmux pane supplies detach/reattach. Interactive launches get a fresh controlling PTY with resize and job control. Pipeline and SDK callers keep their stdio streams and process exit status.
 
@@ -84,28 +86,26 @@ A terminal client can SSH to the host and attach to the tmux session containing 
 
 The experimental `agentwrap hub` gives you one paired Codex host and one named chat per project. You can add projects while it runs. The coordinator handles ChatGPT, pairing and conversations. Each project's shell and patch tools run in a separate Bubblewrap worker with that project's grants. This mode uses experimental app-server APIs tested with the standalone Codex 0.172.0 package and its matching `codex-exec-server` executable.
 
-From the installed launcher, sign in once with ChatGPT and keep the hub running in a terminal or tmux pane.
+Sign in once with ChatGPT. An interactive Codex run, `hub open`, or `hub pair` automatically starts the coordinator through your systemd user manager. The enabled service restarts on failure. User lingering also starts it at boot before you log in.
 
 ```sh
 agentwrap hub login
-agentwrap hub serve
 ```
 
-In another terminal, generate a code and enter it where you added the device during the trial. A code is short-lived. Run `hub pair` again if it expires.
+Generate a code and enter it where you added the device during the trial. A code is short-lived. Run `hub pair` again if it expires.
 
 ```sh
 agentwrap hub pair
 cd ~/src/my-project
-agentwrap hub open audit --rw . --network public
-agentwrap hub list
+agentwrap run codex --name audit --rw . --network public
 ```
 
-Open **audit** under the paired **agentwrap** entry on your phone. The first open sends a brief greeting request because Codex omits empty chats from its native thread list. Use `--prompt "Review the failing tests"` to supply your own first message. Running the same command again returns the existing thread ID and sends no new message. A host-side project script can simply change directory and run that command. Use `hub open` for each chat that needs project access. A new chat created directly on the phone starts without a project assignment.
+The command attaches your terminal to **audit**. Exit the TUI to detach. Use `hub open audit --rw . --network public` for a phone-only launch, and `hub list` to see routing status. Open **audit** under the paired **agentwrap** entry on your phone. The first open sends a brief greeting request because Codex omits empty chats from its native thread list. Use `--prompt "Review the failing tests"` to supply your own first message. Running the same command again returns the existing thread ID and sends no new message. A host-side project script can simply change directory and run that command. Use `hub open` for each chat that needs project access. A new chat created directly on the phone starts without a project assignment.
 
 - **Access.** `hub open` accepts the same file, peer-home privacy, public network and host-service grants as `run codex`. The hub has its own public proxy connection. A worker defaults to offline even while its chat uses ChatGPT. Workers do not receive the hub's login. Per-invocation `--env` and `--secret` are available on foreground launches.
 - **Authentication.** `hub login` uses Codex device authorization and stores refreshable credentials in the hub's private home. Stop the hub before signing in again. For a short run you can also use `agentwrap hub serve --auth-file "$HOME/.codex/auth.json"` with an existing ChatGPT login. This mounts a read-only snapshot for that launch. Restart with fresh credentials if it expires.
 - **Recovery.** Restart `hub serve` with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or use a new name to grant its replacement.
-- **Storage and trust.** The hub stores Codex conversations and pairing in `~/agents/.hub/home/.codex`. Its host-side routing database lives at `~/agents/.hub/projects.sqlite`. Back up the entire state root to retain both the conversations and their assignments. Workers have the ordinary named-session homes and peer views. The coordinator has no project or peer mounts and no local/default Codex executor. Pair only devices that you trust to operate your project chats. Earlier independently paired sessions and the Amber/Blue trial each belong to the Codex installation that created them.
+- **Storage and trust.** The hub stores Codex conversations and pairing in `~/agents/.hub/home/.codex`. Its host-side routing database lives at `~/agents/.hub/projects.sqlite`. Back up the entire state root to retain both the conversations and their assignments. Workers have the ordinary named-session homes and peer views. The terminal client runs in a disposable sandbox with a thread-specific connection. The coordinator has no project or peer mounts and no local/default Codex executor. Pair only devices that you trust to operate your project chats. Earlier independently paired sessions and the Amber/Blue trial each belong to the Codex installation that created them.
 
 ## Network access
 

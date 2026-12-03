@@ -5,6 +5,7 @@ import base64
 from datetime import datetime, timezone
 import json
 import os
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
@@ -57,7 +58,11 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             backend.start()
             try:
                 ids = []
-                for _ in range(2):
+                for attempt in range(2):
+                    if attempt:
+                        # Simulate the original stdio hub's persisted enrollment.
+                        with sqlite3.connect(base / "home/.codex/state_5.sqlite") as db:
+                            db.execute("UPDATE remote_control_enrollments SET app_server_client_name='agentwrap'")
                     ports = {str(server.server_port): server.server_port}
                     async with hub.running(root, auth, network="offline", ports=ports) as (p, _):
                         state = await p.rpc.call("remoteControl/status/read", {})
@@ -157,6 +162,14 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 listed = await p.rpc.call("thread/list", {})
                 self.assertEqual({row["name"]: row["id"] for row in listed["data"]}, ids)
                 self.assertEqual(provider.requests_served, 2)
+                cmd = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "agentwrap", "shell", "amber", "--", "/bin/sh", "-c",
+                    'pwd; test ! -e "$1/project.txt" && echo joined > /tmp/worker-check; exit 23', "sh", str(dirs["blue"]),
+                    env=dict(os.environ, AGENTWRAP_STATE_DIR=str(root)), stdin=-3, stdout=-1, stderr=-1)
+                out, err = await cmd.communicate()
+                self.assertEqual((cmd.returncode, out.decode().strip(), err), (23, str(dirs["amber"]), b""))
+                await turn(p, ids["amber"], [shell("cat /tmp/worker-check > attached-shell.txt")])
+                self.assertEqual((dirs["amber"] / "attached-shell.txt").read_text().strip(), "joined")
                 for name in dirs:
                     await check(p, name, ids[name], "first-" + name)
 

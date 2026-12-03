@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import sys
 import tempfile
@@ -66,6 +67,8 @@ def parser():
     shell = commands.add_parser("shell", help="open a shell with a session's grants")
     for cmd in (new, resume, shell):
         cmd.add_argument("id", metavar="NAME")
+    for cmd in (resume, named):
+        cmd.add_argument("--foreground", action="store_true", help="use a directly launched native agent")
     for cmd in (new, resume, named, shell):
         cmd.add_argument("--env", action="append", default=[], metavar="NAME",
                          help="grant a host environment variable for this invocation")
@@ -188,7 +191,7 @@ def mount_agent(stack, args, fds, family):
 
 
 def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
-            interactive=None, peer_view=True, home_files=None):
+            interactive=None, peer_view=True, home_files=None, internal_mounts=()):
     args = [BWRAP, "--unshare-all", "--unshare-user", "--die-with-parent", "--cap-drop", "ALL",
             "--hostname", "agentwrap", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
     fds = []
@@ -221,8 +224,10 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
         args.extend(["--perms", "0400", "--ro-bind-data", str(fd), f"/run/secrets/{name}"])
     certs = "/etc/ssl/certs/ca-certificates.crt"
     args.extend(["--ro-bind", certs, certs])
-    for name in ("inside.py", "relay.py", "family.py"):
+    for name in ("inside.py", "relay.py", "family.py", "live_shell.py"):
         args.extend(["--ro-bind", str(session.PACKAGE / name), f"{INSIDE}/{name}"])
+    for source, target, writable in internal_mounts:
+        args.extend(["--bind" if writable else "--ro-bind", str(source), target])
     for sock in sockets:
         args.extend(["--ro-bind", str(sock), f"{INSIDE}/{sock.name}"])
     if policy.get("family"):
@@ -264,7 +269,7 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
 
 @asynccontextmanager
 async def process(root, policy, env, secrets, command, family, *, extra_sockets=(),
-                  interactive=None, peer_view=True, home_files=None, **stdio):
+                  interactive=None, peer_view=True, home_files=None, internal_mounts=(), **stdio):
     home = policy.get("home", "/home/agent")
     runtime_env = {"PATH": "/opt/agentwrap-bin:/opt/tools:/usr/bin:/bin", "HOME": home,
                    "USER": "agent", "LOGNAME": "agent", "LANG": "C.UTF-8", "SHELL": "/bin/sh",
@@ -275,6 +280,14 @@ async def process(root, policy, env, secrets, command, family, *, extra_sockets=
             stack.enter_context(session.directory_lock(root / policy["id"], wait=False))
         except BlockingIOError:
             raise ValueError(f"session {policy['id']} is already running") from None
+        if peer_view and policy.get("family"):
+            live = root / policy["id"] / ".live"
+            live.mkdir(mode=0o700, exist_ok=True)
+            session.private_dir(live)
+            endpoint = live / "shell.sock"
+            endpoint.unlink(missing_ok=True)
+            stack.callback(endpoint.unlink, missing_ok=True)
+            internal_mounts = [*internal_mounts, (live, INSIDE + "/live", True)]
         sockets = list(extra_sockets)
         public = policy["network"] == "public"
         ports = policy.get("ports", {})
@@ -292,7 +305,7 @@ async def process(root, policy, env, secrets, command, family, *, extra_sockets=
                 stack.callback(server.close)
                 sockets.append(sock)
         args, fds = sandbox(stack, root / policy["id"], policy, sockets, env, secrets, command, family,
-                            interactive=interactive, peer_view=peer_view, home_files=home_files)
+                            interactive=interactive, peer_view=peer_view, home_files=home_files, internal_mounts=internal_mounts)
         child = await asyncio.create_subprocess_exec(*args, env=runtime_env, pass_fds=fds, **stdio)
         try:
             yield child
@@ -321,6 +334,26 @@ async def run(root, policy, env, secrets, command, family, **sandbox_options):
                     raise
                 status = -int(exc.args[0])
     return status if status >= 0 else 128 - status
+
+
+def active_shell(root, policy):
+    path = root / policy["id"] / ".live/shell.sock"
+    try:
+        fd = session.open_path(path)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            raise ValueError("invalid active shell socket")
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            connection.connect(f"/proc/self/fd/{fd}")
+        except ConnectionRefusedError:
+            connection.close()
+            return None
+        return connection
+    finally:
+        os.close(fd)
 
 
 def main():
@@ -368,7 +401,22 @@ def main():
                 session.create(root, policy, reuse=args.action == "run")
             else:
                 policy = session.read(root, args.id)
+            if args.action == "shell":
+                connection = active_shell(root, policy)
+                if connection is not None:
+                    if env or secrets:
+                        connection.close()
+                        raise ValueError("an attached shell already has the running session's grants")
+                    from . import live_shell
+                    return live_shell.client(connection, command or ["/bin/bash"])
             family = None if args.action == "shell" else policy.get("family")
+            if (family == "codex" and not args.foreground and not command and not env and not secrets
+                    and all(os.isatty(fd) for fd in (0, 1, 2))):
+                from . import hub
+                # Sessions created by older foreground runs keep their native history.
+                history = root / policy["id"] / "home/.codex/sessions"
+                if not any(history.glob("*/*/*/rollout-*.jsonl")):
+                    return asyncio.run(hub.terminal(root, policy))
             if not family and not command:
                 command = ["/bin/bash"]
             return asyncio.run(run(root, policy, env, secrets, command, family))
