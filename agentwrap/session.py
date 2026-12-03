@@ -226,7 +226,7 @@ def seed_home(home, family):
         config.mkdir(parents=True)
         (config / "AGENTS.md").write_text(GUIDANCE)
         host_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode/opencode.json"
-        seed_json_settings(host_config, config / "opencode.json", ("model", "small_model"))
+        seed_json_settings(host_config, config / "opencode.json", ("model",))
     if family == "claude":
         host_config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "settings.json"
         seed_json_settings(host_config, claude / "settings.json", ("model", "effortLevel"))

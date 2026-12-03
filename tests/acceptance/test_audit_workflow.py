@@ -129,18 +129,16 @@ class AuditWorkflowTests(unittest.TestCase):
                               "-w", "%{http_code}", "http://example.org/")
         self.assertEqual(status, "403")
 
-    def test_opencode_local_and_standalone_modes(self):
+    def test_opencode_foreground_command_flags(self):
         tool = self.bin / "opencode"
-        for help_text, field, expected in (("local CLI", "permission", False),
-                                            ("local CLI --standalone", "permissions", True)):
-            with self.subTest(help_text=help_text):
-                tool.write_text("#!/usr/bin/python3\nimport os, sys, json\n"
-                                f"if sys.argv[1:] == ['--help']: print({help_text!r})\n"
-                                "else: print(json.dumps([sys.argv[1:], json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])]))\n")
-                tool.chmod(0o700)
-                args, config = json.loads(self.checked("run", "opencode", "--name", "open", "--", "debug", "paths"))
-                self.assertEqual("--standalone" in args, expected)
-                self.assertIn(field, config)
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        tool.chmod(0o700)
+        for argv, expected in (([], ["--standalone", "--auto"]),
+                               (["run", "hello"], ["run", "--standalone", "--auto", "hello"]),
+                               (["debug", "paths"], ["debug", "paths"])):
+            with self.subTest(argv=argv):
+                output = self.checked("run", "opencode", "--name", "open", "--", *argv)
+                self.assertEqual(output.splitlines(), expected)
 
     def test_host_port_only_and_remapping(self):
         with socket.socket() as host, socket.socket() as other:

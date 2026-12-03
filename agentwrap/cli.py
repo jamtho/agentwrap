@@ -31,19 +31,29 @@ def parser():
                                 epilog="Pass native agent arguments after --. Example: "
                                        "agentwrap run codex --name audit --rw . --network public")
     named.add_argument("family", choices=FAMILIES)
-    named.add_argument("--name", dest="id", metavar="NAME", help="durable session name (generated if omitted)")
-    hub = commands.add_parser("hub", help="manage one paired Codex host with separate project executors")
+    named.add_argument("--name", dest="id", metavar="NAME", help="durable session name (default: FAMILY- plus 12 random hex digits, printed on stderr)")
+    hub = commands.add_parser("hub", help="manage sandboxed agent services and phone connections")
     actions = hub.add_subparsers(dest="hub_action", required=True)
     actions.add_parser("login", help="sign in to ChatGPT in the hub’s private home")
     serve = actions.add_parser("serve", help="run the shared Codex host in the foreground")
     serve.add_argument("--auth-file", type=Path, help="grant a ChatGPT Codex auth.json to the coordinator")
     project = actions.add_parser("open", help="create or reopen a project chat with matching grants")
     project.add_argument("id", metavar="NAME")
-    project.set_defaults(family="codex")
+    project.add_argument("--family", choices=FAMILIES, default="codex")
+    stop = actions.add_parser("stop", help="stop and disable the Codex hub or a named project service")
+    stop.add_argument("id", nargs="?", metavar="NAME")
+    worker = actions.add_parser("worker", help="run a managed project service in the foreground")
+    worker.add_argument("id", metavar="NAME")
+    for cmd in (named, project):
+        cmd.add_argument("--env-file", nargs=2, action="append", default=[], metavar=("NAME", "FILE"),
+                         help="read a credential from a host file at managed provider startup")
     project.add_argument("--prompt", help="opening message for a new chat (default: a brief greeting)")
     listing = actions.add_parser("list", help="show project chats and their routing status")
+    listing.add_argument("--family", choices=FAMILIES, default="codex")
     listing.add_argument("--json", action="store_true", help="print machine-readable project status")
-    actions.add_parser("pair", help="enable phone access and request a pairing code")
+    pair = actions.add_parser("pair", help="request a native device pairing code or link")
+    pair.add_argument("id", nargs="?", metavar="NAME", help="named OpenCode or Claude session")
+    pair.add_argument("--remote", action="store_true", help="ask OpenCode to enable its remote tunnel")
     for flag in ("--ro", "--rw"):
         for cmd in (named, project):
             cmd.add_argument(flag, action="append", default=[], metavar="PATH",
@@ -224,7 +234,7 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
         args.extend(["--perms", "0400", "--ro-bind-data", str(fd), f"/run/secrets/{name}"])
     certs = "/etc/ssl/certs/ca-certificates.crt"
     args.extend(["--ro-bind", certs, certs])
-    for name in ("inside.py", "relay.py", "family.py", "live_shell.py"):
+    for name in ("inside.py", "relay.py", "family.py", "live_shell.py", "native_service.py"):
         args.extend(["--ro-bind", str(session.PACKAGE / name), f"{INSIDE}/{name}"])
     for source, target, writable in internal_mounts:
         args.extend(["--bind" if writable else "--ro-bind", str(source), target])
@@ -410,8 +420,23 @@ def main():
                     from . import live_shell
                     return live_shell.client(connection, command or ["/bin/bash"])
             family = None if args.action == "shell" else policy.get("family")
-            if (family == "codex" and not args.foreground and not command and not env and not secrets
-                    and all(os.isatty(fd) for fd in (0, 1, 2))):
+            refs = getattr(args, "env_file", [])
+            managed = (not getattr(args, "foreground", False) and not command and not env and not secrets
+                       and all(os.isatty(fd) for fd in (0, 1, 2)))
+            if refs and (not managed or family not in ("opencode", "claude")):
+                raise ValueError("--env-file needs a managed OpenCode or Claude session")
+            if managed and family in ("opencode", "claude"):
+                base = root / policy["id"]
+                legacy = ".claude/projects" if family == "claude" else ".local/share/opencode"
+                if not (base / "provider.json").exists() and (base / "home" / legacy).is_dir():
+                    if refs:
+                        raise ValueError("use a new name for a managed service with --env-file")
+                    return asyncio.run(run(root, policy, env, secrets, command, family))
+                from . import provider
+                references = provider.env_references(refs) if args.action == "run" else None
+                thread = asyncio.run(provider.open_project(root, policy, references))
+                return provider.attach(root, policy, thread)
+            if family == "codex" and managed:
                 from . import hub
                 # Sessions created by older foreground runs keep their native history.
                 history = root / policy["id"] / "home/.codex/sessions"

@@ -1,10 +1,10 @@
 # agentwrap
 
-Run Codex, Claude Code or OpenCode in a foreground Bubblewrap sandbox. Give the agent a private, persistent home, explicit access to files and network services, and read-only access to the files in other shared sessions.
+Run Codex, Claude Code or OpenCode in persistent Bubblewrap sandboxes. Give the agent a private, persistent home, explicit access to files and network services, and read-only access to the files in other shared sessions.
 
 ## Install and launch
 
-The tested host is merged-/usr Ubuntu 24.04 with Python 3.11+, Bubblewrap 0.9+, iproute2, util-linux and the system CA bundle. It must allow unprivileged Bubblewrap launches. Install the agent's standalone executable on your host PATH. OpenCode's usual `~/.opencode/bin` location also works.
+The tested host is merged-/usr Ubuntu 24.04 with Python 3.11+, Bubblewrap 0.9+, iproute2, util-linux and the system CA bundle. It must allow unprivileged Bubblewrap launches. Install the agent's standalone executable on your host PATH. OpenCode's usual `~/.opencode/bin` location also works. Managed launches use the systemd user manager. Managed Claude Code also uses tmux inside the sandbox.
 
 ```sh
 uv tool install .
@@ -25,7 +25,7 @@ exec agentwrap run codex --name audit --rw . --network public -- "$@"
 
 Keep the script outside any directory the agent can write. For a local model, replace `--network public` with `--host-port 11434`, or grant both when the task needs them.
 
-If the provider needs authentication, add the credential grant to each launch. For example, with an exported `ANTHROPIC_API_KEY`, run `agentwrap run claude --name review --ro . --network public --env ANTHROPIC_API_KEY`. Agentwrap leaves the host's login files in place. A file passed with `--secret NAME FILE` is available to the agent at `/run/secrets/NAME`.
+For foreground commands, add any credential grant to each launch. For example, with an exported `ANTHROPIC_API_KEY`, run `agentwrap run claude --name review --ro . --network public --env ANTHROPIC_API_KEY`. Agentwrap leaves the host's login files in place. A file passed with `--secret NAME FILE` is available to the agent at `/run/secrets/NAME`.
 
 ## Sessions and commands
 
@@ -39,7 +39,7 @@ If the provider needs authentication, add the credential grant to each launch. F
 
 A named `run` compares the family, working directory, privacy setting and grants on every invocation. Reordering grants is fine. Adding or removing one, changing its access mode, or replacing its source inode stops the launch and reports the difference. Use a new name for a different policy. One sandbox owns each active session. `agentwrap shell NAME` opens Bash in that sandbox, sharing its mounts, network and temporary files. With no agent running it starts a shell under the saved policy. An attached shell uses the existing credentials and supports commands after `--`.
 
-Noninteractive Codex invocations, explicitly granted invocation credentials, native arguments after `--`, and existing standalone conversation histories use the direct foreground launcher. Use `--foreground` to request it explicitly.
+Interactive runs and resumes use a managed service. Noninteractive invocations, invocation-specific credentials, native arguments after `--`, and existing foreground histories use the direct launcher. Use `--foreground` to request it explicitly. To issue a command in an already running worker, use `shell NAME -- COMMAND`.
 
 Arguments after `--` on a named run or resume go to the agent. For example, `agentwrap run codex --name audit --rw . --network public -- exec "summarize the tests"` uses Codex's noninteractive CLI. Put native subcommands first after the separator. An existing host tmux pane supplies detach/reattach. Interactive launches get a fresh controlling PTY with resize and job control. Pipeline and SDK callers keep their stdio streams and process exit status.
 
@@ -48,7 +48,7 @@ Arguments after `--` on a named run or resume go to the agent. For example, `age
 - **Default access.** A bare run sees the read-only system runtime, family executable, private home, writable session workspace and artifacts, private temporary directory and the peer view. Host checkouts and external networking require explicit grants.
 - **Host paths.** Repeat `--ro PATH` and `--rw PATH` for directories or regular files. Each appears at its canonical absolute host path. Launching from a granted directory preserves the working directory. Otherwise the agent starts in its session-owned `/workspace`. A writable checkout is the actual checkout, including any scripts or hooks later run on the host. Overlapping mount targets are rejected.
 - **Alternative destinations.** `--mount-ro SOURCE NAME` and `--mount-rw SOURCE NAME` mount at `/mnt/NAME`. For example, add `--mount-ro "$HOME/.codex/sessions" earlier-codex` for read-only access to existing host conversations. Ordinary explicit directory grants include their contents, including nested mounts and filesystem sockets. The socket filtering described below applies to the automatic peer view.
-- **Durable state.** `~/agents/NAME/` contains the host-owned `session.json`, private `home/`, `work/` and `artifacts/`. Set `AGENTWRAP_STATE_DIR` to choose another private root. In a family session, `$HOME` has the same absolute pathname as the host user's home, backed by that session's own `home/`. Native agent history persists there. `/artifacts` persists and `/tmp` is fresh each launch.
+- **Durable state.** `~/agents/NAME/` contains the host-owned `session.json`, private `home/`, `work/` and `artifacts/`. Set `AGENTWRAP_STATE_DIR` to choose another private root. In a family session, `$HOME` has the same absolute pathname as the host user's home, backed by that session's own `home/`. Foreground agent history persists there. Managed services have additional storage described below. `/artifacts` persists and `/tmp` is fresh each launch.
 - **Source identity.** External grants are pinned by file descriptor for mount setup and checked against the saved device and inode on resume. The launcher installation, state root, control filesystems and reserved sandbox paths are protected. Install a non-editable copy of agentwrap to work on its source checkout.
 
 ### Agent families
@@ -57,30 +57,30 @@ Arguments after `--` on a named run or resume go to the agent. For example, `age
 | --- | --- |
 | Codex | Starts with `--yolo`. Reopens the latest native conversation when the private home contains a rollout. An `exec` invocation uses native `exec resume --last` on return. On creation, copies only the model, reasoning effort, reasoning summary and verbosity strings from the host Codex config. |
 | Claude Code | Starts with `--dangerously-skip-permissions` and continues a prior conversation when the private home contains conversation records. Copies the model and effort settings from the host's `settings.json` on creation. |
-| OpenCode | Starts in the sandbox and requests a private server on CLI versions that advertise `--standalone`. Older versions run locally inside the private namespaces. Uses an allow policy by default and continues the most recent session on an ordinary return. Copies model names from the host's plain `opencode.json` on creation. |
+| OpenCode | Targets OpenCode 2.x, tested with 2.4.4. A managed terminal opens the project's native session with `--auto`. Foreground TUI and `run` launches use `--standalone --auto`. The launcher imports model preferences from the host's plain `opencode.json` on creation. |
 
 Each family has startup instructions describing peer files and host-managed credentials. Sessions own their native config after creation. Host authentication, hooks, external tool configuration and project trust settings are outside the preference import. For an agent with several native threads, use its own session selection options to choose a specific one.
 
 ### OpenCode with OpenRouter
 
-Export `OPENROUTER_API_KEY` from your host credential store. On OpenCode 1.17.9, refresh the model catalog once in the new session, then select Inkling 2 Mini.
+Give the managed service a host file containing the raw OpenRouter key. Choose **Inkling 2 Mini** in the terminal's model picker, or set `"model": "openrouter/thinkingmachines/inkling-2-mini"` in the host's OpenCode config before creating the session. [OpenCode provider guide](https://opencode.ai/docs/providers)
 
 ```sh
 agentwrap run opencode --name inkling --rw . --network public \
-  --env OPENROUTER_API_KEY -- models openrouter --refresh
-agentwrap resume inkling --env OPENROUTER_API_KEY \
-  -- --model openrouter/thinkingmachines/inkling-2-mini
+  --env-file OPENROUTER_API_KEY "$HOME/.config/credentials/openrouter"
+agentwrap resume inkling
 ```
 
-On later visits, use `agentwrap resume inkling --env OPENROUTER_API_KEY`. Only the variable name needs to appear in the host launch script. [OpenCode provider guide](https://opencode.ai/docs/providers) · [Inkling 2 Mini on OpenRouter](https://openrouter.ai/thinkingmachines/inkling-2-mini)
+Each named OpenCode project runs its own native service in its own network namespace. The terminal and paired clients share its stored session. To start it without attaching a terminal, use `agentwrap hub open inkling --family opencode` with the same grants. List projects with `agentwrap hub list --family opencode`.
 
-### Access from a phone
+`--env-file NAME FILE` records the absolute path on the host. It reads the value into the worker's environment at service startup and strips trailing newlines. Use a regular file with no symlink in its path. Keep it outside writable project grants. To rotate a key, replace the file, run `agentwrap hub stop inkling` and then `agentwrap resume inkling`. The project keeps its native session ID. OpenCode keeps its service data, including its conversations and pairing credentials, under `~/agents/inkling/.provider`, outside the peer-home view.
 
-A terminal client can SSH to the host and attach to the tmux session containing agentwrap. Native phone interfaces have separate requirements.
+### OpenCode and Claude on a phone
 
-- Claude Code Remote Control uses outbound HTTPS and requires a full claude.ai subscription login. Enable it with `/remote-control` inside the running session. Create the session with `--private` if it will save a login in its home. [Claude Remote Control](https://code.claude.com/docs/en/remote-control)
-- Each named Codex session has its own Codex home, thread history and remote-control registration. In a running session signed in with ChatGPT, open `/rc`, choose **Enable**, then **Add device** for a short-lived pairing code. Keep the session running while using the phone. On Android, two simultaneously paired named sessions appeared as two hosts, both labeled `agentwrap`. [Codex remote connections](https://learn.chatgpt.com/docs/remote-connections)
-- OpenCode 1.17.9 can serve a web UI inside the sandbox. Its loopback listener is unreachable from the host, and `--host-port` forwards in the opposite direction. Newer OpenCode versions require the shared service for native pairing. [OpenCode CLI](https://opencode.ai/docs/cli)
+- **OpenCode.** In an interactive terminal, run `agentwrap hub pair inkling --remote` and confirm OpenCode's prompt to expose this project's service through OpenTunnel. This requires `--network public`. The link is a one-time credential. A plain `agentwrap hub pair inkling` issues a local link inside the sandbox. We verified local pairing-link generation. The phone-to-tunnel connection still needs a device test. [OpenCode web client](https://opencode.ai/docs/cli/web)
+- **Claude Code.** Run `agentwrap run claude --name review --rw . --private --network public`. Agentwrap starts Claude with `--remote-control review` inside a project-specific tmux server. Complete Claude's sign-in and trust prompts. Enable `/remote-control` if needed after signing in, then open the session in the Claude app using the same eligible account. Use **Ctrl-b d** to detach locally and `agentwrap resume review` to reattach. Its auth and configuration live in `~/agents/review/.provider/claude`, and project transcripts live in the session home's `.claude/projects`. We verified the native onboarding terminal. Signed-in phone delivery still needs a device test. [Claude Remote Control](https://code.claude.com/docs/en/remote-control)
+
+Systemd starts each named service on first use and enables it for subsequent user-manager starts. `agentwrap hub stop NAME` stops and disables a managed OpenCode or Claude project. A later interactive resume starts it again. `hub list --family opencode --json` and `hub list --family claude --json` include each service's unit name for use with `journalctl --user -u UNIT`.
 
 ### One Codex host on your phone
 
@@ -103,8 +103,8 @@ agentwrap run codex --name audit --rw . --network public
 The command attaches your terminal to **audit**. Exit the TUI to detach. Use `hub open audit --rw . --network public` for a phone-only launch, and `hub list` to see routing status. Open **audit** under the paired **agentwrap** entry on your phone. The first open sends a brief greeting request because Codex omits empty chats from its native thread list. Use `--prompt "Review the failing tests"` to supply your own first message. Running the same command again returns the existing thread ID and sends no new message. A host-side project script can simply change directory and run that command. Use `hub open` for each chat that needs project access. A new chat created directly on the phone starts without a project assignment.
 
 - **Access.** `hub open` accepts the same file, peer-home privacy, public network and host-service grants as `run codex`. The hub has its own public proxy connection. A worker defaults to offline even while its chat uses ChatGPT. Workers do not receive the hub's login. Per-invocation `--env` and `--secret` are available on foreground launches.
-- **Authentication.** `hub login` uses Codex device authorization and stores refreshable credentials in the hub's private home. Stop the hub before signing in again. For a short run you can also use `agentwrap hub serve --auth-file "$HOME/.codex/auth.json"` with an existing ChatGPT login. This mounts a read-only snapshot for that launch. Restart with fresh credentials if it expires.
-- **Recovery.** Restart `hub serve` with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or use a new name to grant its replacement.
+- **Authentication.** `hub login` uses Codex device authorization and stores refreshable credentials in the hub's private home. Use `agentwrap hub stop` before signing in again. The next managed launch starts it. For a short run you can also use `agentwrap hub serve --auth-file "$HOME/.codex/auth.json"` with an existing ChatGPT login. This mounts a read-only snapshot for that launch. Restart with fresh credentials if it expires.
+- **Recovery.** Restart the hub with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or use a new name to grant its replacement.
 - **Storage and trust.** The hub stores Codex conversations and pairing in `~/agents/.hub/home/.codex`. Its host-side routing database lives at `~/agents/.hub/projects.sqlite`. Back up the entire state root to retain both the conversations and their assignments. Workers have the ordinary named-session homes and peer views. The terminal client runs in a disposable sandbox with a thread-specific connection. The coordinator has no project or peer mounts and no local/default Codex executor. Pair only devices that you trust to operate your project chats. Earlier independently paired sessions and the Amber/Blue trial each belong to the Codex installation that created them.
 
 ## Network access
@@ -129,7 +129,7 @@ Every newly created session publishes its home to other sessions for this user b
 
 The launcher builds a **file-only view at launch**. It pins each source inode before checking its type, skips nested mounts, symlinks, sockets, FIFOs and devices, then mounts the result read-only. Files on the same filesystem normally use hard links, so in-place updates to a log remain visible. Additions, replacements and newly created sessions appear on the reader's next launch. Filesystems that cannot hard-link a readable regular file use a copy. Removing the original name does not withdraw it from an already running reader. Temporary views are cleaned up on exit. A later launch reaps abandoned views after an abrupt termination.
 
-The host should issue and rotate credentials. Supply them again on each invocation with `--env VARIABLE` or `--secret NAME FILE`. The first passes a single host environment variable. The second copies a regular file into a read-only mount at `/run/secrets/NAME`. Secret values stay out of the manifest and launcher arguments. The agent can use and save the values. A saved token or credential written into a shared home can be read by peers with the token's service-side authority. Use a private session for workloads whose files need confidentiality.
+The host should issue and rotate credentials. For foreground launches, supply them on each invocation with `--env VARIABLE` or `--secret NAME FILE`. The first passes a single host environment variable. The second copies a regular file into a read-only mount at `/run/secrets/NAME`. Secret values stay out of the manifest and launcher arguments. The agent can use and save the values. A saved token or credential written into a shared home can be read by peers with the token's service-side authority. Use a private session for workloads whose files need confidentiality.
 
 ## Generic commands and earlier sessions
 
@@ -145,14 +145,14 @@ Run the default suite, including the project-script and socket-filtering accepta
 python3 -m unittest discover -s tests -v
 ```
 
-Run it with live GitHub and PyPI traffic and the standalone Codex integration enabled.
+Run all integrations with live GitHub and PyPI traffic, standalone Codex, OpenCode 2.4.4, Claude Code and a systemd user manager. The provider tests start and remove temporary services.
 
 ```sh
-AGENTWRAP_LIVE_TESTS=1 AGENTWRAP_CODEX_TESTS=1 python3 -m unittest discover -s tests -v
+AGENTWRAP_LIVE_TESTS=1 AGENTWRAP_CODEX_TESTS=1 AGENTWRAP_PROVIDER_TESTS=1 python3 -m unittest discover -s tests -v
 ```
 
 The shared-hub tests exercise native phone pairing against a local test service, native thread discovery, shell and patch routing, an actual idle unload, a coordinator restart and a replaced project directory. Install the project dependencies into the Python environment running those tests.
 
 The foreground Codex test runs the same named command twice against a scripted local model through a host-port grant. It verifies an actual tool edit on disk and the same native thread ID across launches. The live network test clones a public GitHub repository and installs a pinned PyPI package. The acceptance subset can also be run with `python3 -m unittest discover -s tests/acceptance -v`.
 
-Codex 0.172.0, Claude Code 2.1.274 and OpenCode 1.17.9 were each checked with two launches against disposable local provider fixtures. All three kept their native conversation ID.
+The managed OpenCode test starts two isolated projects, makes two turns against a local provider across a cold restart, checks credential rotation and reattaches the TUI to the saved answers. The managed Claude test attaches to the real onboarding screen with an empty private profile.

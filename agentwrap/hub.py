@@ -369,6 +369,23 @@ async def running(root, auth=None, *, network="public", ports=None):
 
 
 async def command(root, args):
+    from . import provider, service
+    if args.hub_action == "stop":
+        family = "codex"
+        if args.id:
+            policy = session.read(root, args.id)
+            provider.configuration(root, policy)
+            family = policy["family"]
+        await asyncio.to_thread(service.systemctl, "disable", "--now", service.unit_name(root, family, args.id))
+        return 0
+    if args.hub_action == "worker":
+        return await provider.serve(root, args.id)
+    if args.hub_action == "list" and args.family != "codex":
+        return await provider.list_projects(root, args.family, args.json)
+    if args.hub_action == "pair" and args.id:
+        return await provider.pair_project(root, args.id, args.remote)
+    if args.hub_action == "pair" and args.remote:
+        raise ValueError("--remote requires an OpenCode project name")
     if args.hub_action == "login":
         setup(root)
         return await cli.run(root, coordinator_policy(), {}, {}, ["codex", "login", "--device-auth"], None,
@@ -395,6 +412,13 @@ async def command(root, args):
     if args.hub_action == "open":
         policy = cli.new_policy(root, args)
         session.create(root, policy, reuse=True)
+        if policy["family"] != "codex":
+            if args.prompt:
+                raise ValueError("--prompt is supported by hub open for Codex")
+            print(await provider.open_project(root, policy, provider.env_references(args.env_file)))
+            return 0
+        if args.env_file:
+            raise ValueError("--env-file is supported for managed OpenCode and Claude sessions")
         req.update(name=args.id, prompt=args.prompt)
     result = await request(root, req)
     if args.hub_action == "pair":
@@ -424,13 +448,17 @@ async def request(root, req):
         r, w = await streams()
     except (FileNotFoundError, ConnectionRefusedError):
         await asyncio.to_thread(service.ensure, root, "codex")
-        async with asyncio.timeout(60):
-            while True:
-                try:
-                    r, w = await streams()
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    await asyncio.sleep(.1)
+        try:
+            async with asyncio.timeout(60):
+                while True:
+                    try:
+                        r, w = await streams()
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        await asyncio.sleep(.1)
+        except TimeoutError:
+            name = service.unit_name(root, "codex")
+            raise ValueError(f"Codex hub startup timed out. Inspect journalctl --user -u {name}") from None
     try:
         w.write((json.dumps(req) + "\n").encode())
         await w.drain()
