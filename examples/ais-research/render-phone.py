@@ -41,9 +41,6 @@ def main():
     ipv4 = next((a for a in addresses if a in ipaddress.ip_network("100.64.0.0/10")), None)
     if ipv4 is None:
         parser.error("no Tailscale IPv4 address found")
-    host = tailnet["Self"]["DNSName"].rstrip(".") or str(ipv4)
-    if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
-        parser.error("invalid tailnet hostname")
     port = 18493
 
     (dest / "agentwrap-ais-mobile.socket").write_text(f"""[Unit]
@@ -74,7 +71,7 @@ StandardError=journal
     cmd = 'exec "$HOME/.local/bin/agentwrap"'
     (dest / "ais-chat").write_text(f"{prefix}{cmd} resume ais-research\n")
     (dest / "ais-pair").write_text(
-        f"{prefix}{cmd} shell ais-research -- opencode pair --url http://{host}:{port}\n"
+        f"{prefix}{cmd} shell ais-research -- opencode pair --url http://{ipv4}:{port}\n"
     )
 
 

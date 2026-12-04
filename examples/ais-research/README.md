@@ -102,7 +102,7 @@ systemctl --user enable --now agentwrap-ais-mobile.socket
 ais-pair
 ```
 
-Connect Tailscale on the phone. In OpenCode's **Add Server** screen, paste the complete pairing link into **Server address** and tap **Connect**. Pairing links are single-use and expire in five minutes. Run `ais-pair` again for a fresh link. Run `ais-chat` on the host to resume the same conversation.
+Connect the phone to the same tailnet as the server. In OpenCode's **Add Server** screen, paste the complete pairing link into **Server address** and tap **Connect**. The link uses the listener's numeric Tailscale address so pairing also works on phones that cannot resolve the host's MagicDNS name. Pairing links are single-use and expire in five minutes. Run `ais-pair` again for a fresh link. Run `ais-chat` on the host to resume the same conversation.
 
 To compare an existing installation to Git, rerun the renderer and use `diff -u` between the staged and installed files. If you change the listener's address or port, restart its socket after `daemon-reload`. Use the following commands to check the interface binding and OpenCode authentication.
 
