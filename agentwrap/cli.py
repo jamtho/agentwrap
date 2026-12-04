@@ -20,6 +20,7 @@ from .family import FAMILIES
 
 BWRAP = "/usr/bin/bwrap"
 INSIDE = "/run/agentwrap"
+CODEX_PACKAGE_BIN = Path("/opt/agentwrap-bin/codex-package/bin")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
 
@@ -231,7 +232,7 @@ def mount_agent(stack, args, fds, family):
     release = binary.parent.parent
     packaged = (family == "codex" and binary.parent.name == "bin"
                 and (release / "codex-package.json").is_file())
-    target = bindir / "codex-package/bin" if packaged else bindir
+    target = CODEX_PACKAGE_BIN if packaged else bindir
     files = {family: binary}
     if family == "codex":
         for name in ("codex-exec-server", "codex-code-mode-host"):

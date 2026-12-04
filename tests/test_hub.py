@@ -92,7 +92,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 (path / "project.txt").write_text(path.name)
             base = hub.setup(root)
             (base / "home/.codex/config.toml").write_text(
-                'model = "gpt-5.5"\nmodel_provider = "fixture"\n[model_providers.fixture]\n'
+                'model = "gpt-5.5"\nmodel_provider = "fixture"\n[features]\ncode_mode = true\n'
+                'code_mode_host = true\n[model_providers.fixture]\n'
                 'name = "Fixture"\nwire_api = "responses"\n'
                 f'base_url = "http://localhost:{provider.server_port}/v1"\n')
             provider.script = []
@@ -206,9 +207,12 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse((base / "home/.codex" / relative).exists())
                     published = f"{attachments.MOUNT}/amber/{folder.name}"
                     prompt = f"# Files mentioned by the user:\n## notes: {file}\n# Files pasted by the user:\n{paste}\n"
-                    await turn(p, ids["amber"], [shell(
-                        f'cat "{published}/Mac notes ✓.txt" "{published}/pasted-text.txt" > got-upload && '
-                        f'! touch "{published}/read-only" && echo yes > read-only-check')],
+                    cmd = (f'cat "{published}/Mac notes ✓.txt" "{published}/pasted-text.txt" > got-upload && '
+                           f'! touch "{published}/read-only" && echo yes > read-only-check')
+                    # The desktop's model calls exec_command through the native code-mode host.
+                    code = "text(await tools.exec_command(" + json.dumps({"cmd": cmd}) + "))"
+                    await turn(p, ids["amber"], [{"type": "custom_tool_call", "name": "exec", "id": "fc_reader",
+                                                  "call_id": "call_reader", "input": code}],
                         inputs=[{"type": "text", "text": prompt}])
                     self.assertEqual((dirs["amber"] / "got-upload").read_bytes(), b"Mac file bytesClipboard bytes")
                     self.assertTrue((dirs["amber"] / "read-only-check").exists())

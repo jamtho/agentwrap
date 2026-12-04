@@ -379,7 +379,8 @@ async def running(root, auth=None, *, network="public", ports=None):
             upload_server = await asyncio.start_unix_server(uploads.client, path=upload_socket)
             await stack.enter_async_context(upload_server)
             sockets.append(upload_socket)
-            program = cli.INSIDE + "/codex-app-server"
+            # Codex resolves code-mode-host and other helpers relative to its executable.
+            program = str(cli.CODEX_PACKAGE_BIN / "codex-app-server")
             mounts.extend([(binary, program, False), (uploads.published, attachments.MOUNT, False)])
             coordinator_env["AGENTWRAP_NATIVE_ATTACHMENTS"] = "1"
             command = [program]
