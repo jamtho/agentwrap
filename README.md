@@ -29,6 +29,8 @@ For foreground commands, add any credential grant to each launch. For example, w
 
 ## Sessions and commands
 
+Keep named projects for all agent families under the default `~/agents` root. Pick a memorable name once, then use `agentwrap resume NAME` from any directory. Reserve a separate state root for an explicit isolation requirement, such as a worker that must see no other sessions' shared homes.
+
 | Command | Behavior |
 | --- | --- |
 | `agentwrap run codex` | Generate a session name, print it on stderr and start Codex in a private workspace. |
@@ -128,6 +130,10 @@ Public mode sets the usual HTTP and HTTPS proxy variables and `ALL_PROXY` with r
 Add `--deny-net CIDR` for site-specific protected ranges behind upstream NAT or a router that the host sees only through its default gateway. Internet peers see the host's public source IP. Publicly reachable services that trust that IP need an explicit deny or a separate egress identity. Public access covers proxy-aware TCP. UDP, QUIC and transparent public routing are unsupported.
 
 ## Peer homes and credentials
+
+For an agent that owns a GitHub project, prefer direct pushes from its sandbox. Provision a write credential for that repository on the host and grant it to the sessions that need it. A write-enabled GitHub deploy key is one option. Registering the public key is a per-repository operation that can be automated with repository administration access. The Git transport also needs a working route through the sandbox proxy. [GitHub deploy keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+
+Agentwrap currently takes pre-provisioned credentials. For managed OpenCode and Claude sessions, restarting reloads the contents of existing `--env-file` references. Adding another reference or changing a saved mount or network grant currently requires a new session name.
 
 Every newly created session publishes its home to other sessions for this user by default. In the reader's sandbox, `/agents/audit/home` contains the regular files and directories from the shared `audit` home. Use `--private` at creation to exclude a home from other readers. That session can still read shared peers. Peer manifests, workspaces, artifacts and invocation-specific secret mounts stay outside the view.
 

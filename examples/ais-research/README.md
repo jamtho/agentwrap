@@ -6,7 +6,7 @@ Run the commands below from the agentwrap checkout in Bash on the host. The exam
 
 ## Grant one bucket
 
-Use a separate state root so the worker has no other projects' peer homes to read. Keep credential files in a host-owned directory outside that root and any project grants.
+This deployment uses a separate state root so the AIS worker has no other projects' peer homes to read. Ordinary projects share the default `~/agents` root. Keep credential files in a host-owned directory outside the state root and any project grants.
 
 ```sh
 export AGENTWRAP_STATE_DIR="$HOME/.local/share/agentwrap/ais"
