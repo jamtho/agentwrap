@@ -16,7 +16,7 @@ def main():
     dest.mkdir(parents=True, exist_ok=True)
 
     launcher = Path.home() / ".local/bin/agentwrap"
-    root = Path.home() / ".local/share/agentwrap/ais"
+    root = Path.home() / "agents"
     env = dict(os.environ, AGENTWRAP_STATE_DIR=str(root))
     projects = json.loads(subprocess.check_output(
         [launcher, "hub", "list", "--family", "opencode", "--json"], env=env,
@@ -61,13 +61,13 @@ Requisite={unit}
 After={unit}
 
 [Service]
-Environment="AGENTWRAP_STATE_DIR=%h/.local/share/agentwrap/ais"
+Environment="AGENTWRAP_STATE_DIR=%h/agents"
 ExecStart=%h/.local/bin/agentwrap shell ais-research -- /usr/bin/nc.openbsd -N 127.0.0.1 {native[1]}
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 """)
-    prefix = '#!/bin/sh\nset -eu\nexport AGENTWRAP_STATE_DIR="$HOME/.local/share/agentwrap/ais"\n'
+    prefix = '#!/bin/sh\nset -eu\nexport AGENTWRAP_STATE_DIR="$HOME/agents"\n'
     cmd = 'exec "$HOME/.local/bin/agentwrap"'
     (dest / "ais-chat").write_text(f"{prefix}{cmd} resume ais-research\n")
     (dest / "ais-pair").write_text(

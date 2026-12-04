@@ -126,3 +126,21 @@ async def forward_port(path, port):
                 remote[1].close()
 
     return await asyncio.start_unix_server(client, path=path)
+
+
+async def github_ssh(path, excluded):
+    """Transport for repository keys, including sessions with general egress off."""
+    async def client(reader, writer):
+        remote = None
+        try:
+            async with asyncio.timeout(20):
+                remote = await connect_public("ssh.github.com", 443, excluded)
+            await relay((reader, writer), remote)
+        except (OSError, EOFError, ExceptionGroup):
+            pass
+        finally:
+            writer.close()
+            if remote:
+                remote[1].close()
+
+    return await asyncio.start_unix_server(client, path=path)

@@ -6,10 +6,10 @@ Run the commands below from the agentwrap checkout in Bash on the host. The exam
 
 ## Grant one bucket
 
-This deployment uses a separate state root so the AIS worker has no other projects' peer homes to read. Ordinary projects share the default `~/agents` root. Keep credential files in a host-owned directory outside the state root and any project grants.
+The AIS worker uses the same `~/agents` root as every other project. `--private` hides its home from peers and `--no-peer-read` omits their homes from its sandbox. Keep credential files in a host-owned directory outside the state root and any project grants.
 
 ```sh
-export AGENTWRAP_STATE_DIR="$HOME/.local/share/agentwrap/ais"
+export AGENTWRAP_STATE_DIR="$HOME/agents"
 credentials="$HOME/.config/agentwrap/credentials/ais-research"
 example=examples/ais-research
 umask 077
@@ -38,7 +38,7 @@ The port grant below makes the MinIO API reachable from the worker. The key limi
 ## Start the chat
 
 ```sh
-sid=$(agentwrap hub open ais-research --family opencode --private --network public \
+sid=$(agentwrap hub open ais-research --family opencode --private --no-peer-read --network public \
   --host-port 9000 \
   --env-file AWS_ACCESS_KEY_ID "$credentials/AWS_ACCESS_KEY_ID" \
   --env-file AWS_SECRET_ACCESS_KEY "$credentials/AWS_SECRET_ACCESS_KEY" \

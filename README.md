@@ -25,21 +25,22 @@ exec agentwrap run codex --name audit --rw . --network public -- "$@"
 
 Keep the script outside any directory the agent can write. For a local model, replace `--network public` with `--host-port 11434`, or grant both when the task needs them.
 
-For foreground commands, add any credential grant to each launch. For example, with an exported `ANTHROPIC_API_KEY`, run `agentwrap run claude --name review --ro . --network public --env ANTHROPIC_API_KEY`. Agentwrap leaves the host's login files in place. A file passed with `--secret NAME FILE` is available to the agent at `/run/secrets/NAME`.
+For a credential needed on a single foreground launch, grant it for that invocation. For example, with an exported `ANTHROPIC_API_KEY`, run `agentwrap run claude --name review --ro . --network public --env ANTHROPIC_API_KEY`. Agentwrap leaves the host's login files in place. A file passed with `--secret NAME FILE` is available to the agent at `/run/secrets/NAME`.
 
 ## Sessions and commands
 
-Keep named projects for all agent families under the default `~/agents` root. Pick a memorable name once, then use `agentwrap resume NAME` from any directory. Reserve a separate state root for an explicit isolation requirement, such as a worker that must see no other sessions' shared homes.
+Keep named projects for all agent families under the default `~/agents` root. Pick a memorable name once, then use `agentwrap resume NAME` from any directory. Use `--no-peer-read` for a worker that should have no access to shared homes. Its name stays in the same list.
 
 | Command | Behavior |
 | --- | --- |
 | `agentwrap run codex` | Generate a session name, print it on stderr and start Codex in a private workspace. |
 | `agentwrap run claude --name review --ro .` | Create or reopen a Claude Code session with read-only access to this checkout. |
 | `agentwrap resume audit` | Use the saved family, working directory and grants. Reacquire invocation-specific credentials as needed. |
+| `agentwrap grant audit --rw DIR` | Give a stopped agent write access to a directory. Resume it by name with its updated grants. |
 | `agentwrap shell audit` | Inspect that session from Bash. For a noninteractive check, use e.g. `agentwrap shell audit -- pwd`. |
 | `agentwrap list` / `agentwrap show audit` | List saved sessions or inspect one host-side policy, including file access, network and privacy. |
 
-A named `run` compares the family, working directory, privacy setting and grants on every invocation. Reordering grants is fine. Adding or removing one, changing its access mode, or replacing its source inode stops the launch and reports the difference. Use a new name for a different policy. One sandbox owns each active session. `agentwrap shell NAME` opens Bash in that sandbox, sharing its mounts, network and temporary files. With no agent running it starts a shell under the saved policy. An attached shell uses the existing credentials and supports commands after `--`.
+A named `run` compares the family, working directory, privacy setting and grants on every invocation. Reordering grants is fine. Adding or removing one, changing its access mode, or replacing its source inode stops the launch and reports the difference. To change grants deliberately, stop the worker and use `agentwrap grant NAME`. A subsequent `resume NAME` uses the updated policy. One sandbox owns each active session. `agentwrap shell NAME` opens Bash in that sandbox, sharing its mounts, network and temporary files. With no agent running it starts a shell under the saved policy. An attached shell uses the existing credentials and supports commands after `--`.
 
 Interactive runs and resumes use a managed service. Noninteractive invocations, invocation-specific credentials, native arguments after `--`, and existing foreground histories use the direct launcher. Use `--foreground` to request it explicitly. To issue a command in an already running worker, use `shell NAME -- COMMAND`.
 
@@ -82,7 +83,7 @@ Each named OpenCode project runs its own native service in its own network names
 - **OpenCode.** In an interactive terminal, run `agentwrap hub pair inkling --remote` and confirm OpenCode's prompt to expose this project's service through OpenTunnel. This requires `--network public`. The link is a one-time credential. A plain `agentwrap hub pair inkling` issues a local link inside the sandbox. Android pairing and model replies worked over OpenTunnel in the phone trial. [OpenCode web client](https://opencode.ai/docs/cli/web)
 - **Claude Code.** Run `agentwrap run claude --name review --rw . --private --network public`. Agentwrap starts Claude with `--remote-control review` inside a project-specific tmux server. Complete Claude's sign-in and trust prompts. Enable `/remote-control` if needed after signing in, then open the session in the Claude app using the same eligible account. Use **Ctrl-b d** to detach locally and `agentwrap resume review` to reattach. Its auth and configuration live in `~/agents/review/.provider/claude`, and project transcripts live in the session home's `.claude/projects`. We verified the native onboarding terminal. Signed-in phone delivery still needs a device test. [Claude Remote Control](https://code.claude.com/docs/en/remote-control)
 
-Systemd starts each named service on first use and enables it for subsequent user-manager starts. `agentwrap hub stop NAME` stops and disables a managed OpenCode or Claude project. A later interactive resume starts it again. `hub list --family opencode --json` and `hub list --family claude --json` include each service's unit name for use with `journalctl --user -u UNIT`.
+Systemd starts each named service on first use and enables it for subsequent user-manager starts. `agentwrap hub stop NAME` stops one managed project. OpenCode and Claude disable its systemd unit. Codex disconnects its executor and remembers to leave it stopped across coordinator restarts. A later interactive resume starts it again. `hub list --family opencode --json` and `hub list --family claude --json` include each service's unit name for use with `journalctl --user -u UNIT`.
 
 For the tailnet-only setup used by the AIS research chat, the worked example includes the read-only MinIO policy, DuckDB environment, systemd listener, terminal and phone shortcuts, and verification commands. [Reproduce the AIS research setup](examples/ais-research/README.md)
 
@@ -110,7 +111,7 @@ The command attaches your terminal to **audit**. Exit the TUI to detach. Use `hu
 
 - **Access.** `hub open` accepts the same file, peer-home privacy, public network and host-service grants as `run codex`. The hub has its own public proxy connection. A worker defaults to offline even while its chat uses ChatGPT. Workers do not receive the hub's login. Per-invocation `--env` and `--secret` are available on foreground launches.
 - **Authentication.** `hub login` uses Codex device authorization and stores refreshable credentials in the hub's private home. Use `agentwrap hub stop` before signing in again. The next managed launch starts it. For a short run you can also use `agentwrap hub serve --auth-file "$HOME/.codex/auth.json"` with an existing ChatGPT login. This mounts a read-only snapshot for that launch. Restart with fresh credentials if it expires.
-- **Recovery.** Restart the hub with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or use a new name to grant its replacement.
+- **Recovery.** Restart the hub with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or stop the worker and explicitly grant the replacement directory.
 - **Storage and trust.** The hub stores Codex conversations and pairing in `~/agents/.hub/home/.codex`. Its host-side routing database lives at `~/agents/.hub/projects.sqlite`. Back up the entire state root to retain both the conversations and their assignments. Workers have the ordinary named-session homes and peer views. The terminal client runs in a disposable sandbox with a thread-specific connection. The coordinator has no project or peer mounts and no local/default Codex executor. Pair only devices that you trust to operate your project chats. Earlier independently paired sessions and the Amber/Blue trial each belong to the Codex installation that created them.
 
 ## Network access
@@ -131,11 +132,29 @@ Add `--deny-net CIDR` for site-specific protected ranges behind upstream NAT or 
 
 ## Peer homes and credentials
 
-For an agent that owns a GitHub project, prefer direct pushes from its sandbox. Provision a write credential for that repository on the host and grant it to the sessions that need it. A write-enabled GitHub deploy key is one option. Registering the public key is a per-repository operation that can be automated with repository administration access. The Git transport also needs a working route through the sandbox proxy. [GitHub deploy keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+### Give an agent a repository
 
-Agentwrap currently takes pre-provisioned credentials. For managed OpenCode and Claude sessions, restarting reloads the contents of existing `--env-file` references. Adding another reference or changing a saved mount or network grant currently requires a new session name.
+From the checkout, grant direct Git access when you create the chat. The first grant for each repository registers a write-enabled SSH deploy key using a host-side `GH_TOKEN` or `GITHUB_TOKEN` with **Administration: write** for that repository. Supply that token through your host credential manager. Subsequent launches and sessions reuse the registered key. GitHub enforces the repository boundary and its branch rules. Git access includes fetch and push. [GitHub deploy key permissions](https://docs.github.com/en/rest/deploy-keys/deploy-keys#create-a-deploy-key)
 
-Every newly created session publishes its home to other sessions for this user by default. In the reader's sandbox, `/agents/audit/home` contains the regular files and directories from the shared `audit` home. Use `--private` at creation to exclude a home from other readers. That session can still read shared peers. Peer manifests, workspaces, artifacts and invocation-specific secret mounts stay outside the view.
+```sh
+agentwrap run codex --name atlas --rw . --network public --github my-account/atlas
+```
+
+Inside the agent, an ordinary `git push origin main` works with a lowercase `https://github.com/my-account/atlas.git` or `git@github.com:my-account/atlas.git` remote. Repeat `--github` to grant additional repositories. Git uses a fixed SSH connection to `ssh.github.com:443` even with general internet access off. This requires OpenSSH and OpenBSD netcat on the host. The worker verifies GitHub's published Ed25519 host key. [GitHub SSH fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+
+The host keeps each private key in `~/.config/agentwrap/github/OWNER/REPO`. The worker gets a read-only copy in `/run/agentwrap/github` for the duration of its launch. The worker can read that key. The host registration token and personal SSH agent stay on the host. To revoke the credential for every session using it, delete the deploy key in the repository's settings. To provision a replacement, move the corresponding host key directory aside and repeat the grant.
+
+### Update an existing chat
+
+```sh
+agentwrap hub stop atlas
+agentwrap grant atlas --github my-account/second-repo --secret-file registry "$HOME/.config/credentials/registry"
+agentwrap resume atlas
+```
+
+For headless use, `agentwrap hub resume atlas` starts the saved managed chat and prints its native thread ID. For a foreground worker, exit it before running `grant`. The command takes the same exclusive session lock as the launcher. It preserves the name, native chat, workspace, working directory and unspecified grants. Repeat a mount target to change its mode or explicitly approve a replacement inode. Repeat a port, service alias, or credential name to change its mapping. `--network offline` turns off general public egress. `agentwrap show NAME` displays the effective settings and credential paths. Persistent `--secret-file NAME FILE` mounts the value at `/run/secrets/NAME`, and `--env-file NAME FILE` loads it as an environment variable. Both reread the host file on each worker launch. Managed Codex grants go to the project's tool executor. Codex model authentication belongs to the coordinator.
+
+Every newly created session publishes its home to other sessions for this user by default. In the reader's sandbox, `/agents/audit/home` contains the regular files and directories from the shared `audit` home. Use `--private` at creation to exclude a home from other readers. Add `--no-peer-read` to omit the peer tree from that session too. Peer manifests, workspaces, artifacts and invocation-specific secret mounts stay outside the view.
 
 The launcher builds a **file-only view at launch**. It pins each source inode before checking its type, skips nested mounts, symlinks, sockets, FIFOs and devices, then mounts the result read-only. Files on the same filesystem normally use hard links, so in-place updates to a log remain visible. Additions, replacements and newly created sessions appear on the reader's next launch. Filesystems that cannot hard-link a readable regular file use a copy. Removing the original name does not withdraw it from an already running reader. Temporary views are cleaned up on exit. A later launch reaps abandoned views after an abrupt termination.
 
@@ -166,3 +185,5 @@ The shared-hub tests exercise native phone pairing against a local test service,
 The foreground Codex test runs the same named command twice against a scripted local model through a host-port grant. It verifies an actual tool edit on disk and the same native thread ID across launches. The live network test clones a public GitHub repository and installs a pinned PyPI package. The acceptance subset can also be run with `python3 -m unittest discover -s tests/acceptance -v`.
 
 The managed OpenCode test starts two isolated projects, makes two turns against a local provider across a cold restart, checks credential rotation and reattaches the TUI to the saved answers. The managed Claude test attaches to the real onboarding screen with an empty private profile.
+
+To include the disposable SSH server test, install the optional test dependency `asyncssh` in the test environment. It checks a full `git push` from an offline worker to a bare repository.

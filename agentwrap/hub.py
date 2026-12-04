@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, closing
-import hashlib
 import hmac
 import json
 import os
@@ -68,16 +67,16 @@ def coordinator_policy(network="public", ports=None):
             "private": True, "grants": [], "deny": [], "services": {}, "home": "/home/agent", "cwd": "/workspace"}
 
 
-def digest(policy):
-    return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
-
-
 class Projects:
     def __init__(self, root, db):
         self.root = root
         self.db = db
         db.execute("CREATE TABLE IF NOT EXISTS projects "
                    "(name TEXT PRIMARY KEY, policy_hash TEXT NOT NULL, thread TEXT UNIQUE, opened INTEGER NOT NULL DEFAULT 0)")
+        db.execute("CREATE TABLE IF NOT EXISTS stopped (name TEXT PRIMARY KEY)")
+        self.stopped = {name for name, in db.execute("SELECT name FROM stopped")}
+        self.connections = {}
+        self.environments = {}
         self.workers = {}
         self.settings = {}
         self.verified = {}
@@ -114,7 +113,8 @@ class Projects:
 
     async def restore(self, name):
         try:
-            await self.attach(name)
+            if name not in self.stopped:
+                await self.attach(name)
         except RoutingError:
             raise
         except (ValueError, OSError) as exc:
@@ -125,11 +125,14 @@ class Projects:
         from websockets.exceptions import ConnectionClosed
         route = ws.request.path
         worker = self.workers.get(route)
-        if not worker or not hmac.compare_digest(ws.request.headers.get("Authorization", ""),
+        if not worker or worker[0]["id"] in self.stopped or not hmac.compare_digest(ws.request.headers.get("Authorization", ""),
                                                   "Bearer " + worker[1]):
             await ws.close(1008, "unknown worker")
             return
         policy = worker[0]
+        task = asyncio.current_task()
+        connections = self.connections.setdefault(policy["id"], {})
+        connections[task] = ws
         try:
             async with cli.process(self.root, policy, {}, {},
                                    ["/opt/agentwrap-bin/codex-exec-server", "--listen", "stdio://"], None,
@@ -159,20 +162,22 @@ class Projects:
         except (OSError, ValueError) as exc:
             print(f"agentwrap: executor {policy['id']}: {exc}", file=sys.stderr, flush=True)
             await ws.close(1011, "executor unavailable")
+        finally:
+            connections.pop(task, None)
 
     async def attach(self, name, *, create=False):
         expected, thread = self.db.execute(
             "SELECT policy_hash, thread FROM projects WHERE name=?", (name,)).fetchone()
         policy = session.read(self.root, name)
-        if policy.get("family") != "codex" or digest(policy) != expected:
+        if policy.get("family") != "codex" or session.fingerprint(policy) != expected:
             raise ValueError(f"{name}: saved project policy changed")
-        for grant in policy["grants"]:
+        for grant in session.effective(self.root, policy)["grants"]:
             # Report a replaced grant before advertising an executor. Mount setup
             # independently checks and pins the same identity for the worker.
             with session.pinned_grant(grant):
                 pass
         # The ID fits Codex's restricted alphabet even for dotted or 64-character session names.
-        eid = expected
+        eid = self.environments.setdefault(name, expected)
         route = "/" + eid
         if route not in self.workers:
             token = secrets.token_urlsafe(32)
@@ -230,8 +235,10 @@ class Projects:
                 for name, thread, eid in self.db.execute("SELECT name, thread, policy_hash FROM projects ORDER BY name"):
                     status = "unavailable"
                     error = self.errors.get(name)
-                    if thread in self.verified:
-                        info = await self.rpc.call("environment/status", {"environmentId": eid})
+                    if name in self.stopped:
+                        status, error = "stopped", None
+                    elif thread in self.verified:
+                        info = await self.rpc.call("environment/status", {"environmentId": self.verified[thread][0]})
                         status, error = info["status"], info.get("error")
                     rows.append({"name": name, "thread": thread, "status": status, "error": error})
                 return rows
@@ -241,15 +248,45 @@ class Projects:
                 if not pair.get("manualPairingCode"):
                     raise ValueError("Codex did not issue a manual pairing code")
                 return pair["manualPairingCode"]
-            if action != "open":
+            if action == "route":
+                name = session.validate_id(req["name"])
+                assigned = self.verified.get(req["thread"])
+                if name in self.stopped or not assigned or assigned[0] != self.environments.get(name):
+                    raise ValueError(f"{name} has no active executor")
+                return self.environments[name]
+            if action == "stop":
+                name = session.validate_id(req["name"])
+                row = self.db.execute("SELECT thread FROM projects WHERE name=?", (name,)).fetchone()
+                if not row:
+                    raise ValueError(f"{name} has no managed Codex worker")
+                with self.db:
+                    self.db.execute("INSERT OR IGNORE INTO stopped VALUES (?)", (name,))
+                if name in self.stopped:
+                    return None
+                self.stopped.add(name)
+                self.verified.pop(row[0], None)
+                previous = self.environments.get(name)
+                if previous:
+                    self.workers.pop("/" + previous, None)
+                # A new exec-server process cannot resume the previous native transport session.
+                self.environments[name] = secrets.token_hex(32)
+                connections = self.connections.get(name, {}).copy()
+                await asyncio.gather(*(ws.close(1001, "project stopped") for ws in connections.values()))
+                await asyncio.gather(*connections, return_exceptions=True)
+                return None
+            if action not in ("open", "resume"):
                 raise ValueError("unknown hub request")
             name = session.validate_id(req["name"])
             policy = session.read(self.root, name)
             if policy.get("family") != "codex":
                 raise ValueError("expected a Codex session")
+            if action == "resume" and not self.db.execute("SELECT 1 FROM projects WHERE name=?", (name,)).fetchone():
+                raise ValueError(f"{name} has no managed Codex worker")
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO projects (name, policy_hash) VALUES (?,?)",
-                                (name, digest(policy)))
+                                (name, session.fingerprint(policy)))
+                self.db.execute("DELETE FROM stopped WHERE name=?", (name,))
+            self.stopped.discard(name)
             thread = await self.attach(name, create=True)
             opened, = self.db.execute("SELECT opened FROM projects WHERE name=?", (name,)).fetchone()
             if not opened:
@@ -374,9 +411,23 @@ async def command(root, args):
         family = "codex"
         if args.id:
             policy = session.read(root, args.id)
+            if policy.get("family") == "codex":
+                await request(root, {"action": "stop", "name": args.id})
+                return 0
             provider.configuration(root, policy)
             family = policy["family"]
         await asyncio.to_thread(service.systemctl, "disable", "--now", service.unit_name(root, family, args.id))
+        return 0
+    if args.hub_action == "resume":
+        policy = session.read(root, args.id)
+        if policy.get("family") == "codex":
+            thread = await request(root, {"action": "resume", "name": args.id})
+        elif policy.get("family") in ("opencode", "claude"):
+            provider.configuration(root, policy)
+            thread = await provider.open_project(root, policy)
+        else:
+            raise ValueError("expected a named agent project")
+        print(thread)
         return 0
     if args.hub_action == "worker":
         return await provider.serve(root, args.id)
@@ -411,14 +462,12 @@ async def command(root, args):
     req = {"action": args.hub_action}
     if args.hub_action == "open":
         policy = cli.new_policy(root, args)
-        session.create(root, policy, reuse=True)
+        policy = session.create(root, policy, reuse=True)
         if policy["family"] != "codex":
             if args.prompt:
                 raise ValueError("--prompt is supported by hub open for Codex")
-            print(await provider.open_project(root, policy, provider.env_references(args.env_file)))
+            print(await provider.open_project(root, policy))
             return 0
-        if args.env_file:
-            raise ValueError("--env-file is supported for managed OpenCode and Claude sessions")
         req.update(name=args.id, prompt=args.prompt)
     result = await request(root, req)
     if args.hub_action == "pair":
@@ -507,7 +556,8 @@ async def terminal_bridge(client, base, thread, policy):
                         # the default (disabled) executor unless made explicit.
                         params.pop("cwd", None)
                         if method != "thread/resume":
-                            params["environments"] = [{"environmentId": digest(policy), "cwd": policy["cwd"]}]
+                            eid = await request(base.parent, {"action": "route", "name": policy["id"], "thread": thread})
+                            params["environments"] = [{"environmentId": eid, "cwd": policy["cwd"]}]
                         frame = json.dumps(message)
                     await server.send(frame)
 

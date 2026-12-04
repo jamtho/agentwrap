@@ -101,7 +101,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     PYTHONPATH=str(Path(__file__).resolve().parents[1])), stdout=-1, stderr=-1)
                 out, err = await child.communicate()
                 self.assertEqual(child.returncode, 0, err.decode())
-                return out.decode().strip() if args[0] == "open" else json.loads(out)
+                return out.decode().strip() if args[0] != "list" else json.loads(out)
 
             async def turn(p, tid, items):
                 end = asyncio.get_running_loop().create_future()
@@ -172,6 +172,19 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((dirs["amber"] / "attached-shell.txt").read_text().strip(), "joined")
                 for name in dirs:
                     await check(p, name, ids[name], "first-" + name)
+
+                await client("stop", "amber")
+                self.assertEqual((await client("list", "--json"))[0]["status"], "stopped")
+                credential = Path(temp, "project-token")
+                credential.write_text("updated")
+                edit = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "agentwrap", "grant", "amber", "--secret-file", "project", str(credential),
+                    env=dict(os.environ, AGENTWRAP_STATE_DIR=str(root)))
+                self.assertEqual(await edit.wait(), 0)
+                await check(p, "blue", ids["blue"], "other-stopped")
+                self.assertEqual(await client("resume", "amber"), ids["amber"])
+                await turn(p, ids["amber"], [shell("cat /run/secrets/project > credential-check")])
+                self.assertEqual((dirs["amber"] / "credential-check").read_text(), "updated")
 
                 # Drop the supervisor's native subscription on purpose and let
                 # Codex perform its real idle unload before using the thread again.

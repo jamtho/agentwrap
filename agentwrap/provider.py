@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,10 +12,10 @@ import uuid
 from . import cli, live_shell, service, session
 
 
-def configuration(root, policy, references=None, *, create=False):
+def configuration(root, policy, *, create=False):
     base = root / policy["id"]
     path = base / "provider.json"
-    fingerprint = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+    fingerprint = session.fingerprint(policy)
     with session.directory_lock(root):
         if not path.exists():
             if not create:
@@ -24,23 +23,21 @@ def configuration(root, policy, references=None, *, create=False):
             identifier = uuid.uuid4()
             if policy["family"] == "opencode":
                 identifier = "ses_" + identifier.hex[:26]
-            data = {"policy": fingerprint, "session": str(identifier), "env_files": references or {}}
+            data = {"policy": fingerprint, "session": str(identifier)}
             with tempfile.NamedTemporaryFile(mode="w", dir=base, delete=False) as tmp:
                 json.dump(data, tmp)
             os.replace(tmp.name, path)
         data = json.loads(path.read_text())
         if data["policy"] != fingerprint:
             raise ValueError("the managed project's grants have changed")
-        if references is not None and data["env_files"] != references:
-            raise ValueError("saved provider credential references differ; use resume or another name")
         return data
 
 
-def env_references(pairs):
+def file_references(pairs, pattern):
     refs = {}
     for key, path in pairs:
-        if not cli.ENV_NAME.fullmatch(key) or key in refs:
-            raise ValueError(f"invalid or duplicate variable: {key}")
+        if not pattern.fullmatch(key) or key in refs:
+            raise ValueError(f"invalid or duplicate credential name: {key}")
         location = Path(path).expanduser().absolute()
         with credential_file(location):
             refs[key] = str(location)
@@ -59,9 +56,9 @@ def credential_file(path):
         os.close(fd)
 
 
-def environment(data):
+def environment(refs):
     env = {}
-    for key, path in data["env_files"].items():
+    for key, path in refs.items():
         with credential_file(Path(path)) as source:
             env[key] = source.read().rstrip("\r\n")
     return env
@@ -73,7 +70,7 @@ async def serve(root, name):
     if family not in ("opencode", "claude"):
         raise ValueError("expected an OpenCode or Claude session")
     data = configuration(root, policy)
-    env = environment(data)
+    env = {}
     state = root / name / ".provider"
     state.mkdir(mode=0o700, exist_ok=True)
     session.private_dir(state)
@@ -92,8 +89,8 @@ async def serve(root, name):
         return await proc.wait()
 
 
-async def open_project(root, policy, references=None):
-    data = configuration(root, policy, references, create=True)
+async def open_project(root, policy):
+    data = configuration(root, policy, create=True)
     await asyncio.to_thread(service.ensure, root, policy["family"], policy["id"])
     return data["session"]
 
@@ -137,8 +134,8 @@ async def pair_project(root, name, remote):
         raise ValueError("use hub pair without a project name for Codex")
     if remote and family != "opencode":
         raise ValueError("--remote is an OpenCode pairing option")
-    if remote and policy["network"] != "public":
-        raise ValueError("OpenCode's remote tunnel requires a project created with --network public")
+    if remote and session.effective(root, policy)["network"] != "public":
+        raise ValueError("OpenCode's remote tunnel requires --network public")
     data = configuration(root, policy)
     await asyncio.to_thread(service.ensure, root, family, name)
     if family == "claude":

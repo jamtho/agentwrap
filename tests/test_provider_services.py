@@ -147,10 +147,16 @@ class ManagedServices(unittest.TestCase):
                 return self.invoke("shell", "amber", "--", "opencode", "run", "--auto", "--model", "test/fixture",
                                    "--session", sid, message)
             self.assertIn("Fixture reply.", prompt("Reply to the first message."))
+            blocked = subprocess.run([*self.cli, "grant", "amber", "--no-peer-read"], env=self.env,
+                                     capture_output=True, text=True)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("is running", blocked.stderr)
             key.write_text("test-key-two")
             self.invoke("hub", "stop", "amber")
-            self.assertEqual(self.invoke("hub", "open", "amber", "--family", "opencode", "--rw", ".", *options,
-                                         cwd=amber), sid)
+            self.invoke("grant", "amber", "--no-peer-read", "--env-file", "EXTRA", str(key))
+            self.assertEqual(self.invoke("hub", "resume", "amber"), sid)
+            self.invoke("shell", "amber", "--", "test", "!", "-e", "/agents")
+            self.assertEqual(self.invoke("shell", "amber", "--", "printenv", "EXTRA"), "test-key-two")
             self.assertEqual(self.invoke("shell", "amber", "--", "printenv", "OPENROUTER_API_KEY"), "test-key-two")
             self.assertIn("Fixture reply.", prompt("Reply again."))
             self.assertIn("Reply to the first message.", json.dumps(server.requests[-1]["messages"]))

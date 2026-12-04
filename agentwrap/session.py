@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -73,7 +74,8 @@ def directory_lock(path, wait=True):
 
 
 def check_source(path, root):
-    forbidden = [root.resolve(), PACKAGE, Path("/proc"), Path("/dev"), Path("/sys"), Path("/run")]
+    from . import github
+    forbidden = [github.store().resolve(), root.resolve(), PACKAGE, Path("/proc"), Path("/dev"), Path("/sys"), Path("/run")]
     if (path == Path("/tmp") or any(overlaps(path, other) for other in forbidden)
             or Path.home().is_relative_to(path)):
         raise ValueError(f"grant overlaps a protected location: {path}")
@@ -99,6 +101,7 @@ def validate(policy, name, root):
     fields = {"version", "id", "network", "grants", "deny", "services"}
     if type(policy) is dict and policy.get("version") == 2:
         fields.update(("family", "private", "ports", "home", "cwd"))
+        fields.update(set(policy) & {"github", "no_peer_read", "env_files", "secret_files"})
     if (type(policy) is not dict or set(policy) != fields
             or type(policy["version"]) is not int or policy["version"] not in (1, 2)
             or policy["id"] != name or policy["network"] not in ("public", "offline")
@@ -112,6 +115,18 @@ def validate(policy, name, root):
 
 
 def validate_layout(policy):
+    from . import github
+    if "no_peer_read" in policy and type(policy["no_peer_read"]) is not bool:
+        raise ValueError("invalid peer access")
+    repos = policy.get("github", [])
+    if not isinstance(repos, list) or [github.repository(x) for x in repos] != sorted(set(repos)):
+        raise ValueError("invalid GitHub repositories")
+    for field in ("env_files", "secret_files"):
+        refs = policy.get(field, {})
+        pattern = re.compile(r"[A-Za-z_][A-Za-z_0-9]*") if field == "env_files" else NAME
+        if not isinstance(refs, dict) or any(not pattern.fullmatch(k) or not isinstance(v, str)
+                or not Path(v).is_absolute() or ".." in Path(v).parts for k, v in refs.items()):
+            raise ValueError(f"invalid {field} references")
     if (policy["family"] not in (None, *FAMILIES) or type(policy["private"]) is not bool
             or type(policy["ports"]) is not dict):
         raise ValueError("invalid agent session")
@@ -204,6 +219,44 @@ def read(root, name):
     return policy
 
 
+def fingerprint(policy):
+    return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+
+def effective(root, base):
+    """Apply operator edits without changing the identity bound to a native chat."""
+    directory = root / base["id"]
+    policy = dict(base)
+    try:
+        record = json.loads((directory / "access.json").read_text())
+    except FileNotFoundError:
+        record = None
+    if record is not None:
+        if record["base"] != fingerprint(base):
+            raise ValueError("grant update belongs to a different session policy")
+        policy.update(record["changes"])
+    # Before grant updates, managed provider credentials lived in provider.json.
+    legacy = directory / "provider.json"
+    if legacy.exists():
+        data = json.loads(legacy.read_text())
+        if data["policy"] != fingerprint(base):
+            raise ValueError("the managed project's grants have changed")
+        refs = data.get("env_files", {}) | policy.get("env_files", {})
+        if refs:
+            policy["env_files"] = refs
+    validate(policy, base["id"], root)
+    return policy
+
+
+def save_access(root, base, policy):
+    changes = {k: v for k, v in policy.items() if v != base.get(k)}
+    record = {"base": fingerprint(base), "changes": changes}
+    with tempfile.NamedTemporaryFile(mode="w", dir=root / base["id"], delete=False) as tmp:
+        json.dump(record, tmp, indent=2)
+        tmp.write("\n")
+    os.replace(tmp.name, root / base["id"] / "access.json")
+
+
 def sessions(root):
     private_dir(root)
     for entry in sorted(root.iterdir()):
@@ -268,11 +321,16 @@ def create(root, policy, reuse=False):
         if os.path.lexists(root / name):
             if not reuse:
                 raise ValueError(f"session already exists: {name}")
-            saved = read(root, name)
-            for key, value in policy.items():
+            base = read(root, name)
+            saved = effective(root, base)
+            for key in sorted(set(saved) | set(policy)):
+                value = policy.get(key)
                 if saved.get(key) != value:
                     raise ValueError(f"session {name} has different {key}: saved {saved.get(key)!r}, requested {value!r}")
-            return
+            return base
+        from . import github
+        for repo in policy.get("github", []):
+            github.ensure(repo)
         staging = Path(tempfile.mkdtemp(prefix=".creating-", dir=root))
         try:
             for child in ("home", "work", "artifacts"):
@@ -280,6 +338,7 @@ def create(root, policy, reuse=False):
             seed_home(staging / "home", policy.get("family"))
             (staging / "session.json").write_text(json.dumps(policy, indent=2) + "\n")
             staging.rename(root / name)
+            return policy
         finally:
             if staging.exists():
                 shutil.rmtree(staging)

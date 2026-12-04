@@ -15,7 +15,7 @@ import sys
 import tempfile
 import uuid
 
-from . import peers, proxy, session
+from . import github, peers, proxy, session
 from .family import FAMILIES
 
 BWRAP = "/usr/bin/bwrap"
@@ -32,6 +32,8 @@ def parser():
                                        "agentwrap run codex --name audit --rw . --network public")
     named.add_argument("family", choices=FAMILIES)
     named.add_argument("--name", dest="id", metavar="NAME", help="durable session name (default: FAMILY- plus 12 random hex digits, printed on stderr)")
+    edit = commands.add_parser("grant", help="update the grants of a stopped named agent")
+    edit.add_argument("id", metavar="NAME")
     hub = commands.add_parser("hub", help="manage sandboxed agent services and phone connections")
     actions = hub.add_subparsers(dest="hub_action", required=True)
     actions.add_parser("login", help="sign in to ChatGPT in the hub’s private home")
@@ -40,13 +42,20 @@ def parser():
     project = actions.add_parser("open", help="create or reopen a project chat with matching grants")
     project.add_argument("id", metavar="NAME")
     project.add_argument("--family", choices=FAMILIES, default="codex")
+    restart = actions.add_parser("resume", help="start a saved managed chat by name and print its native ID")
+    restart.add_argument("id", metavar="NAME")
     stop = actions.add_parser("stop", help="stop and disable the Codex hub or a named project service")
     stop.add_argument("id", nargs="?", metavar="NAME")
     worker = actions.add_parser("worker", help="run a managed project service in the foreground")
     worker.add_argument("id", metavar="NAME")
-    for cmd in (named, project):
+    for cmd in (named, project, edit):
         cmd.add_argument("--env-file", nargs=2, action="append", default=[], metavar=("NAME", "FILE"),
-                         help="read a credential from a host file at managed provider startup")
+                         help="load an environment variable from a host file at each worker launch")
+        cmd.add_argument("--secret-file", nargs=2, action="append", default=[], metavar=("NAME", "FILE"),
+                         help="mount a host file at /run/secrets/NAME on each launch")
+        cmd.add_argument("--github", action="append", default=[], metavar="OWNER/REPO",
+                         help="grant direct Git access using a repository-specific deploy key")
+        cmd.add_argument("--no-peer-read", action="store_true", help="omit other sessions' homes from this sandbox")
     project.add_argument("--prompt", help="opening message for a new chat (default: a brief greeting)")
     listing = actions.add_parser("list", help="show project chats and their routing status")
     listing.add_argument("--family", choices=FAMILIES, default="codex")
@@ -55,19 +64,20 @@ def parser():
     pair.add_argument("id", nargs="?", metavar="NAME", help="named OpenCode or Claude session")
     pair.add_argument("--remote", action="store_true", help="ask OpenCode to enable its remote tunnel")
     for flag in ("--ro", "--rw"):
-        for cmd in (named, project):
+        for cmd in (named, project, edit):
             cmd.add_argument(flag, action="append", default=[], metavar="PATH",
                              help="grant this path at its host location (repeatable)")
     workspace = new.add_mutually_exclusive_group()
     workspace.add_argument("--rw", metavar="DIR", help="writable /workspace")
     workspace.add_argument("--ro", metavar="DIR", help="read-only /workspace")
     new.add_argument("--tool-dir", metavar="DIR", help="read-only tools on PATH at /opt/tools")
-    for cmd in (named, new, project):
+    for cmd in (named, new, project, edit):
         cmd.add_argument("--mount-ro", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
         cmd.add_argument("--mount-rw", action="append", nargs=2, default=[], metavar=("SOURCE", "NAME"))
-        cmd.add_argument("--network", choices=("public", "offline"), default="offline",
+        cmd.add_argument("--network", choices=("public", "offline"), default=None if cmd is edit else "offline",
                          help="public proxy access (default: offline)")
-        cmd.add_argument("--private", action="store_true", help="exclude this home from other sessions' views")
+        if cmd is not edit:
+            cmd.add_argument("--private", action="store_true", help="exclude this home from other sessions' views")
         cmd.add_argument("--deny-net", action="append", default=[], metavar="CIDR")
         cmd.add_argument("--service", nargs=3, action="append", default=[], metavar=("DNS.NAME", "IP", "PORT"),
                          help="grant an exact internal TCP endpoint via a proxy alias")
@@ -123,9 +133,58 @@ def new_policy(root, args):
         if alias in services:
             raise ValueError(f"duplicate service alias: {alias}")
         services[alias] = [str(ipaddress.ip_address(address)), int(port)]
-    return {"version": 2, "id": args.id, "network": args.network, "services": services,
-            "ports": ports, "private": args.private, "family": family, "home": home, "cwd": cwd,
+    extra = {}
+    if getattr(args, "no_peer_read", False):
+        extra["no_peer_read"] = True
+    if getattr(args, "github", []):
+        extra["github"] = sorted({github.repository(repo) for repo in args.github})
+    from . import provider
+    for field in ("env_file", "secret_file"):
+        pairs = getattr(args, field, [])
+        if pairs:
+            pattern = ENV_NAME if field == "env_file" else session.NAME
+            extra[field + "s"] = provider.file_references(pairs, pattern)
+    return {**extra, "version": 2, "id": args.id, "network": args.network, "services": services,
+            "ports": ports, "private": getattr(args, "private", False), "family": family, "home": home, "cwd": cwd,
             "deny": sorted({str(ipaddress.ip_network(x)) for x in args.deny_net}), "grants": grants}
+
+
+def update_grants(root, args):
+    base = session.read(root, args.id)
+    if not base.get("family"):
+        raise ValueError("grant requires a named agent session")
+    args.family = base["family"]
+    requested = new_policy(root, args)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(session.directory_lock(root / args.id, wait=False))
+        except BlockingIOError:
+            raise ValueError(f"{args.id} is running; stop the worker before changing grants") from None
+        current = session.effective(root, base)
+        updated = dict(current)
+        mounts = {g["target"]: g for g in current["grants"]}
+        targets = set()
+        for g in requested["grants"]:
+            if g["target"] in targets:
+                raise ValueError(f"duplicate grant target: {g['target']}")
+            targets.add(g["target"])
+            mounts[g["target"]] = g
+        updated["grants"] = sorted(mounts.values(), key=lambda g: g["target"])
+        for field in ("env_files", "secret_files", "services", "ports"):
+            if requested.get(field):
+                updated[field] = current.get(field, {}) | requested[field]
+        for field in ("github", "deny"):
+            if requested.get(field):
+                updated[field] = sorted(set(current.get(field, [])) | set(requested[field]))
+        if args.network:
+            updated["network"] = args.network
+        if args.no_peer_read:
+            updated["no_peer_read"] = True
+        session.validate(updated, args.id, root)
+        for repo in requested.get("github", []):
+            github.ensure(repo)
+        if updated != current:
+            session.save_access(root, base, updated)
 
 
 def inherited(names):
@@ -229,6 +288,8 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
     data("/etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
     data(f"{INSIDE}/env.json", json.dumps(env))
     data(f"{INSIDE}/launch.json", json.dumps(family))
+    if policy.get("github"):
+        github.mount(policy["github"], data)
     for name, fd in secrets.items():
         fds.append(fd)
         args.extend(["--perms", "0400", "--ro-bind-data", str(fd), f"/run/secrets/{name}"])
@@ -242,7 +303,7 @@ def sandbox(stack, directory, policy, sockets, env, secrets, command, family, *,
         args.extend(["--ro-bind", str(sock), f"{INSIDE}/{sock.name}"])
     if policy.get("family"):
         mount_agent(stack, args, fds, policy["family"])
-    if policy["version"] == 2 and peer_view:
+    if policy["version"] == 2 and peer_view and not policy.get("no_peer_read"):
         view = stack.enter_context(peers.view(directory.parent, directory.name))
         args.extend(["--ro-bind", str(view), "/agents"])
     own = {"home": home, "artifacts": "/artifacts"}
@@ -290,6 +351,16 @@ async def process(root, policy, env, secrets, command, family, *, extra_sockets=
             stack.enter_context(session.directory_lock(root / policy["id"], wait=False))
         except BlockingIOError:
             raise ValueError(f"session {policy['id']} is already running") from None
+        if peer_view:
+            from . import provider
+            policy = session.effective(root, policy)
+            env = provider.environment(policy.get("env_files", {})) | env
+            secrets = dict(secrets)
+            for name, path in policy.get("secret_files", {}).items():
+                if name in secrets:
+                    raise ValueError(f"duplicate secret: {name}")
+                stream = stack.enter_context(provider.credential_file(Path(path)))
+                secrets[name] = stream.fileno()
         if peer_view and policy.get("family"):
             live = root / policy["id"] / ".live"
             live.mkdir(mode=0o700, exist_ok=True)
@@ -301,8 +372,13 @@ async def process(root, policy, env, secrets, command, family, *, extra_sockets=
         sockets = list(extra_sockets)
         public = policy["network"] == "public"
         ports = policy.get("ports", {})
-        if public or policy["services"] or ports:
+        if public or policy["services"] or ports or policy.get("github"):
             temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="agentwrap-", dir="/tmp")))
+            if policy.get("github"):
+                sock = temp / "github.sock"
+                server = await proxy.github_ssh(sock, tuple(map(ipaddress.ip_network, policy["deny"])))
+                stack.callback(server.close)
+                sockets.append(sock)
             if public or policy["services"]:
                 sock = temp / "public.sock"
                 server = await proxy.listen(sock, tuple(map(ipaddress.ip_network, policy["deny"])),
@@ -379,6 +455,9 @@ def main():
         if args.action == "hub":
             from . import hub
             return asyncio.run(hub.command(root, args))
+        if args.action == "grant":
+            update_grants(root, args)
+            return 0
         if args.action == "list":
             if root.exists():
                 for saved in session.sessions(root):
@@ -388,7 +467,7 @@ def main():
                     print(label)
             return 0
         if args.action == "show":
-            print(json.dumps(session.read(root, args.id), indent=2))
+            print(json.dumps(session.effective(root, session.read(root, args.id)), indent=2))
             return 0
         env = inherited(args.env)
         with ExitStack() as stack:
@@ -408,7 +487,7 @@ def main():
                     args.id = f"{args.family}-{uuid.uuid4().hex[:12]}"
                     print(f"agentwrap session: {args.id}", file=sys.stderr)
                 policy = new_policy(root, args)
-                session.create(root, policy, reuse=args.action == "run")
+                policy = session.create(root, policy, reuse=args.action == "run")
             else:
                 policy = session.read(root, args.id)
             if args.action == "shell":
@@ -420,21 +499,15 @@ def main():
                     from . import live_shell
                     return live_shell.client(connection, command or ["/bin/bash"])
             family = None if args.action == "shell" else policy.get("family")
-            refs = getattr(args, "env_file", [])
             managed = (not getattr(args, "foreground", False) and not command and not env and not secrets
                        and all(os.isatty(fd) for fd in (0, 1, 2)))
-            if refs and (not managed or family not in ("opencode", "claude")):
-                raise ValueError("--env-file needs a managed OpenCode or Claude session")
             if managed and family in ("opencode", "claude"):
                 base = root / policy["id"]
                 legacy = ".claude/projects" if family == "claude" else ".local/share/opencode"
                 if not (base / "provider.json").exists() and (base / "home" / legacy).is_dir():
-                    if refs:
-                        raise ValueError("use a new name for a managed service with --env-file")
                     return asyncio.run(run(root, policy, env, secrets, command, family))
                 from . import provider
-                references = provider.env_references(refs) if args.action == "run" else None
-                thread = asyncio.run(provider.open_project(root, policy, references))
+                thread = asyncio.run(provider.open_project(root, policy))
                 return provider.attach(root, policy, thread)
             if family == "codex" and managed:
                 from . import hub
