@@ -61,6 +61,13 @@ pub(crate) async fn route(request: &mut ClientRequest) -> Result<Option<ClientRe
         };
     }
     let (thread, input) = match request {
+        ClientRequest::FsCreateDirectory { params, .. }
+            if !attachment_path(&params.path.as_path().to_string_lossy()) =>
+        {
+            // Before sending a turn, Desktop tries to create an optional visualization
+            // directory. It skips unavailable optional roots on a filesystem errno.
+            return Err(internal_error("EACCES: directory creation outside the agentwrap attachment store is denied"));
+        }
         ClientRequest::FsCreateDirectory { params, .. } => fs!("mkdir", params, FsCreateDirectoryResponse),
         ClientRequest::FsWriteFile { params, .. } => fs!("write", params, FsWriteFileResponse),
         ClientRequest::FsReadFile { params, .. } => fs!("read", params, FsReadFileResponse),

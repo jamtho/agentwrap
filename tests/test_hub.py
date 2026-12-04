@@ -196,6 +196,14 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(await p.rpc.call("fs/readFile", {"path": path}), payload)
                     with self.assertRaisesRegex(RpcError, "local filesystem is not configured"):
                         await p.rpc.call("fs/readFile", {"path": "/home/agent/.codex/auth.json"})
+                    # The Mac prepares an optional visualization root on Submit, even for
+                    # text files. It aborts the turn on an unrecognized filesystem error.
+                    relative = Path("visualizations/2026/12/04") / ids["amber"]
+                    with self.assertRaisesRegex(RpcError, r"^EACCES:"):
+                        await p.rpc.call("fs/createDirectory", {
+                            "path": str(Path("/home/agent/.codex") / relative), "recursive": True,
+                        })
+                    self.assertFalse((base / "home/.codex" / relative).exists())
                     published = f"{attachments.MOUNT}/amber/{folder.name}"
                     prompt = f"# Files mentioned by the user:\n## notes: {file}\n# Files pasted by the user:\n{paste}\n"
                     await turn(p, ids["amber"], [shell(
