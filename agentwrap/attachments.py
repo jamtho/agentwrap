@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import time
 
-from . import session
+from . import exports, session
 
 ROOT = PurePosixPath("/home/agent/.codex/attachments")
 # Desktop creates a fresh UUID directory for each upload or paste.
@@ -111,6 +111,8 @@ class Store:
         return result
 
     def handle(self, method, params):
+        if method in ("export_stat", "export_read"):
+            return exports.handle(self.base, method, params)
         with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
             db.execute("BEGIN IMMEDIATE" if method in ("deliver", "mkdir", "write", "remove") else "BEGIN")
             if method == "deliver":
@@ -176,17 +178,29 @@ class Store:
             raise ValueError("invalid attachment operation")
 
     async def client(self, reader, writer):
+        started = False
         try:
-            async with asyncio.timeout(90):
-                size = int.from_bytes(await reader.readexactly(4), "big")
-                if size > MAX_FRAME:
-                    raise ValueError("attachment request too large")
-                req = json.loads(await reader.readexactly(size))
-                result = await asyncio.to_thread(self.handle, req["method"], req["params"])
-                reply = json.dumps({"result": result}).encode()
-        except (ValueError, KeyError, TypeError, OSError, EOFError, sqlite3.Error) as error:
-            reply = json.dumps({"error": str(error)[:300]}).encode()
-        try:
+            try:
+                async with asyncio.timeout(90):
+                    size = int.from_bytes(await reader.readexactly(4), "big")
+                    if size > MAX_FRAME:
+                        raise ValueError("attachment request too large")
+                    req = json.loads(await reader.readexactly(size))
+                    if req["method"] == "export_stream":
+                        with exports.open_file(self.base, req["params"]["path"]) as (src, info):
+                            reply = json.dumps({"result": {"size": info.st_size}}).encode()
+                            writer.write(len(reply).to_bytes(4, "big") + reply)
+                            started = True
+                            await writer.drain()
+                            if info.st_size:
+                                await asyncio.get_running_loop().sendfile(writer.transport, src, count=info.st_size)
+                            return
+                    result = await asyncio.to_thread(self.handle, req["method"], req["params"])
+                    reply = json.dumps({"result": result}).encode()
+            except (ValueError, KeyError, TypeError, OSError, EOFError, sqlite3.Error) as error:
+                if started:
+                    return  # The reader detects a truncated stream by its announced size.
+                reply = json.dumps({"error": str(error)[:300]}).encode()
             writer.write(len(reply).to_bytes(4, "big") + reply)
             await writer.drain()
         finally:

@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 
-from . import attachments, cli, session
+from . import attachments, cli, exports, session
 from .codex_rpc import CodexRPC
 
 PORT = 17846  # Inside the coordinator's private network namespace.
@@ -75,6 +75,8 @@ class Projects:
         db.execute("CREATE TABLE IF NOT EXISTS projects "
                    "(name TEXT PRIMARY KEY, policy_hash TEXT NOT NULL, thread TEXT UNIQUE, opened INTEGER NOT NULL DEFAULT 0)")
         db.execute("CREATE TABLE IF NOT EXISTS stopped (name TEXT PRIMARY KEY)")
+        if uploads:
+            exports.setup(db)
         self.stopped = {name for name, in db.execute("SELECT name FROM stopped")}
         self.connections = {}
         self.environments = {}
@@ -87,6 +89,8 @@ class Projects:
 
     def notify(self, method, params):
         thread = params.get("threadId")
+        if self.uploads and method == "item/completed":
+            exports.record(self.db, thread, params["item"])
         if method == "thread/settings/updated":
             selected = params["threadSettings"].get("environments")
             if thread in self.settings:
@@ -381,7 +385,8 @@ async def running(root, auth=None, *, network="public", ports=None):
             sockets.append(upload_socket)
             # Codex resolves code-mode-host and other helpers relative to its executable.
             program = str(cli.CODEX_PACKAGE_BIN / "codex-app-server")
-            mounts.extend([(binary, program, False), (uploads.published, attachments.MOUNT, False)])
+            mounts.extend([(binary, program, False), (uploads.published, attachments.MOUNT, False),
+                           (session.PACKAGE / "export_reader.py", cli.INSIDE + "/export_reader.py", False)])
             coordinator_env["AGENTWRAP_NATIVE_ATTACHMENTS"] = "1"
             command = [program]
         proc = await stack.enter_async_context(cli.process(
@@ -409,6 +414,12 @@ async def running(root, auth=None, *, network="public", ports=None):
         await projects.rpc.initialize()
         for (name,) in db.execute("SELECT name FROM projects ORDER BY name").fetchall():
             await projects.restore(name)
+        if uploads:
+            for (thread,) in db.execute("SELECT thread FROM projects WHERE thread IS NOT NULL").fetchall():
+                try:
+                    await exports.recover(db, projects.rpc, thread)
+                except (ValueError, OSError) as exc:
+                    print(f"agentwrap: could not index saved artifact links for {thread}: {exc}", file=sys.stderr)
         watcher = asyncio.create_task(projects.restore_closed())
         supervisor = asyncio.gather(reader, watcher)
         stack.push_async_callback(cancel, supervisor)

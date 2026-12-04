@@ -112,7 +112,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(child.returncode, 0, err.decode())
                 return out.decode().strip() if args[0] != "list" else json.loads(out)
 
-            async def turn(p, tid, items, *, inputs=None):
+            async def turn(p, tid, items, *, inputs=None, reply="Done."):
                 end = asyncio.get_running_loop().create_future()
                 notify = p.rpc.notify
                 def observe(method, params):
@@ -120,7 +120,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     if method == "turn/completed" and params["threadId"] == tid and not end.done():
                         end.set_result(params["turn"])
                 p.rpc.notify = observe
-                provider.script.extend([*items, answer("msg_answer", "Done.")])
+                provider.script.extend([*items, answer("msg_answer", reply)])
                 try:
                     await p.rpc.call("turn/start", {"threadId": tid, "input": inputs or [{"type": "text", "text": "Test."}]})
                     completed = await asyncio.wait_for(end, 30)
@@ -230,6 +230,39 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                                         for request in provider.recorded for message in request["input"]
                                         for part in (message.get("content") or []) if isinstance(part, dict)))
                     del provider.recorded
+                    # A paired Mac checks metadata then streams a literal cat to display or save the file.
+                    preview = "/artifacts/amber-design/preview.png"
+                    art = root / "amber/artifacts/amber-design"
+                    art.mkdir()
+                    pixels = bytes(range(256)) * 600
+                    (art / "preview.png").write_bytes(pixels)
+                    await turn(p, ids["amber"], [], reply=f"![Preview]({preview})")
+                    stat = await p.rpc.call("fs/getMetadata", {"path": preview})
+                    self.assertTrue(stat["isFile"])
+                    direct = await p.rpc.call("fs/readFile", {"path": preview})
+                    self.assertEqual(base64.b64decode(direct["dataBase64"]), pixels)
+                    chunks = bytearray()
+                    exited = asyncio.get_running_loop().create_future()
+                    notify = p.rpc.notify
+                    def watch(method, params):
+                        notify(method, params)
+                        if params.get("processHandle") == "mac-preview":
+                            if method == "process/outputDelta" and params["stream"] == "stdout":
+                                chunks.extend(base64.b64decode(params["deltaBase64"]))
+                            if method == "process/exited":
+                                exited.set_result(params["exitCode"])
+                    p.rpc.notify = watch
+                    args = {"processHandle": "mac-preview", "cwd": "/", "streamStdin": True,
+                            "streamStdoutStderr": True, "timeoutMs": None, "outputBytesCap": None}
+                    try:
+                        await p.rpc.call("process/spawn", {**args, "command": ["/bin/cat", preview]})
+                        self.assertEqual(await asyncio.wait_for(exited, 10), 0)
+                        self.assertEqual(chunks, pixels)
+                        for argv in (["/bin/cat", "/home/agent/.codex/auth.json"], ["sh", "-c", "true"]):
+                            with self.assertRaisesRegex(RpcError, "local environment is not configured"):
+                                await p.rpc.call("process/spawn", {**args, "command": argv})
+                    finally:
+                        p.rpc.notify = notify
                     # Desktop can clean its staging path when the composer releases the paste.
                     await p.rpc.call("fs/remove", {"path": paste, "force": True})
 

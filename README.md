@@ -128,7 +128,18 @@ agentwrap hub list
 
 The next service start picks up the adapter. Restarting interrupts running worker processes, including project preview servers. Device pairing and saved chats persist. The adapter is pinned to the upstream app-server protocol version. Check compatibility before updating the host's standalone Codex package.
 
-The upstream file-upload request contains a path and file bytes. The target thread ID arrives with the message. Agentwrap stages uploads under `~/agents/.hub/uploads.sqlite` and publishes sent files under `~/agents/.hub/attachments/PROJECT/`. Include both in your state-root backups. The Mac's paste registry stays private to the coordinator. The adapter handles only Desktop's attachment directory and leaves the coordinator's local executor disabled. To exercise the attachment flow in the native hub tests, set `AGENTWRAP_CODEX_TESTS=1` and run the hub tests with the adapter installed, or set `AGENTWRAP_TEST_ATTACHMENT_SERVER` to a test build.
+The upstream file-upload request contains a path and file bytes. The target thread ID arrives with the message. Agentwrap stages uploads under `~/agents/.hub/uploads.sqlite` and publishes sent files under `~/agents/.hub/attachments/PROJECT/`. Include both in your state-root backups. The Mac's paste registry stays private to the coordinator. The coordinator keeps its local executor disabled. To exercise the attachment flow in the native hub tests, set `AGENTWRAP_CODEX_TESTS=1` and run the hub tests with the adapter installed, or set `AGENTWRAP_TEST_ATTACHMENT_SERVER` to a test build.
+
+### Show images and download files in a paired Mac chat
+
+Save the output under `/artifacts` in the project worker and link it in an assistant reply. With the coordinator adapter installed, Codex on Mac can display the image inline and open or save the linked file. Use a project-specific directory so links in different chats have distinct paths.
+
+```markdown
+![Banner preview](/artifacts/channel-banner/desktop.jpg)
+[Download the editable project](/artifacts/channel-banner/editable-project.zip)
+```
+
+The hub records which project shared each path and restores links from saved assistant replies when it starts. It serves regular files under that project's artifact directory over the paired connection. It rejects symlinks, unshared paths, and paths claimed by multiple projects. Desktop can stream downloads, and the separate base64 file-read API accepts up to 32 MiB per file.
 
 ## Network access
 

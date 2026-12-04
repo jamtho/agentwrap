@@ -61,6 +61,12 @@ pub(crate) async fn route(request: &mut ClientRequest) -> Result<Option<ClientRe
         };
     }
     let (thread, input) = match request {
+        ClientRequest::FsGetMetadata { params, .. } if params.path.as_path().starts_with("/artifacts") => {
+            return Ok(Some(call::<_, FsGetMetadataResponse>("export_stat", params).await?.into()));
+        }
+        ClientRequest::FsReadFile { params, .. } if params.path.as_path().starts_with("/artifacts") => {
+            return Ok(Some(call::<_, FsReadFileResponse>("export_read", params).await?.into()));
+        }
         ClientRequest::FsCreateDirectory { params, .. }
             if !attachment_path(&params.path.as_path().to_string_lossy()) =>
         {

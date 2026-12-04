@@ -22,3 +22,31 @@
          let connection_id = connection_request_id.connection_id;
          self.initialize_processor.track_initialized_request(
              connection_id,
+--- a/codex-rs/app-server/src/request_processors/process_exec_processor.rs
++++ b/codex-rs/app-server/src/request_processors/process_exec_processor.rs
+@@ -69,9 +69,23 @@
+     pub(crate) async fn process_spawn(
+         &self,
+         request_id: ConnectionRequestId,
+-        params: ProcessSpawnParams,
++        mut params: ProcessSpawnParams,
+     ) -> Result<(), JSONRPCErrorError> {
+-        self.require_local_environment()?;
++        // Desktop on Linux uses a streaming cat to fetch a file after fs/getMetadata.
++        // Run only our fixed broker client, never a caller-selected program or environment.
++        if let [program, path] = params.command.as_slice()
++            && program == "/bin/cat" && path.starts_with("/artifacts/")
++            && std::env::var_os("AGENTWRAP_NATIVE_ATTACHMENTS").is_some()
++            && params.cwd.as_path() == std::path::Path::new("/") && !params.tty
++            && params.env.as_ref().is_none_or(|env| env.is_empty())
++        {
++            params.command = vec![
++                "/usr/bin/python3".into(), "-IS".into(),
++                "/run/agentwrap/export_reader.py".into(), path.clone(),
++            ];
++        } else {
++            self.require_local_environment()?;
++        }
+         let ProcessSpawnParams {
+             command,
+             process_handle,
