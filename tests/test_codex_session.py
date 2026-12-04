@@ -17,7 +17,9 @@ class FixtureProvider(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if hasattr(self.server, "recorded"):
+            self.server.recorded.append(json.loads(body))
         if self.path != "/v1/responses":
             self.send_error(404)
             return

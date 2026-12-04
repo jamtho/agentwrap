@@ -1,0 +1,24 @@
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -120,6 +120,7 @@
+ mod daemon_thread_recovery;
+ mod dynamic_tools;
+ mod effective_plugin_change;
++mod attachments;
+ mod error_code;
+ mod extensions;
+ mod external_agent_migration;
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -1053,6 +1053,11 @@
+         {
+             return Err(invalid_request(experimental_required_message(reason)));
+         }
++        let mut codex_request = codex_request;
++        if let Some(response) = crate::attachments::route(&mut codex_request).await? {
++            self.outgoing.send_response(connection_request_id, response).await;
++            return Ok(());
++        }
+         let connection_id = connection_request_id.connection_id;
+         self.initialize_processor.track_initialized_request(
+             connection_id,

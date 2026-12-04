@@ -114,6 +114,22 @@ The command attaches your terminal to **audit**. Exit the TUI to detach. Use `hu
 - **Recovery.** Restart the hub with the same state root to reuse the installation, pairing and native thread IDs. The hub checks each policy and grant identity, reconnects the worker, resumes the thread, and checks Codex's acknowledgement of its selected executor and working directory. It holds a subscription and repeats the assignment if Codex unloads the thread. Recovery sends no model prompt. A missing or replaced grant leaves the chat without project tools. Restore the original directory and repeat the same `hub open` command to retry, or stop the worker and explicitly grant the replacement directory.
 - **Storage and trust.** The hub stores Codex conversations and pairing in `~/agents/.hub/home/.codex`. Its host-side routing database lives at `~/agents/.hub/projects.sqlite`. Back up the entire state root to retain both the conversations and their assignments. Workers have the ordinary named-session homes and peer views. The terminal client runs in a disposable sandbox with a thread-specific connection. The coordinator has no project or peer mounts and no local/default Codex executor. Pair only devices that you trust to operate your project chats. Earlier independently paired sessions and the Amber/Blue trial each belong to the Codex installation that created them.
 
+### Attach files from Codex on a Mac
+
+In an existing agentwrap project chat, use **+** to attach a file or paste into the composer and send the message. Short pastes can travel as ordinary text. When Desktop stages a file or long paste, it uploads through the paired Codex connection. The project receives a read-only copy at `/run/agentwrap/attachments/PROJECT/UPLOAD-ID/FILENAME`. It can copy that file into its writable workspace to edit it. Sent files survive hub restarts. Other workers receive only their own project's attachments.
+
+Install the matching coordinator adapter once on the Linux host. The build script targets the x86-64 standalone Codex 0.172.0 package and requires Docker, curl, patch, Python 3 and roughly 12 GB of temporary space. From the agentwrap checkout:
+
+```sh
+native/codex-0.172.0/install.sh
+agentwrap hub stop
+agentwrap hub list
+```
+
+The next service start picks up the adapter. Restarting interrupts running worker processes, including project preview servers. Device pairing and saved chats persist. The adapter is pinned to the upstream app-server protocol version. Check compatibility before updating the host's standalone Codex package.
+
+The upstream file-upload request contains a path and file bytes. The target thread ID arrives with the message. Agentwrap stages uploads under `~/agents/.hub/uploads.sqlite` and publishes sent files under `~/agents/.hub/attachments/PROJECT/`. Include both in your state-root backups. The Mac's paste registry stays private to the coordinator. The adapter handles only Desktop's attachment directory and leaves the coordinator's local executor disabled. To exercise the attachment flow in the native hub tests, set `AGENTWRAP_CODEX_TESTS=1` and run the hub tests with the adapter installed, or set `AGENTWRAP_TEST_ATTACHMENT_SERVER` to a test build.
+
 ## Network access
 
 | Grant | What the agent can reach |

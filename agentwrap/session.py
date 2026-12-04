@@ -74,8 +74,8 @@ def directory_lock(path, wait=True):
 
 
 def check_source(path, root):
-    from . import github
-    forbidden = [github.store().resolve(), root.resolve(), PACKAGE, Path("/proc"), Path("/dev"), Path("/sys"), Path("/run")]
+    from . import attachments, github
+    forbidden = [attachments.installation().resolve(), github.store().resolve(), root.resolve(), PACKAGE, Path("/proc"), Path("/dev"), Path("/sys"), Path("/run")]
     if (path == Path("/tmp") or any(overlaps(path, other) for other in forbidden)
             or Path.home().is_relative_to(path)):
         raise ValueError(f"grant overlaps a protected location: {path}")

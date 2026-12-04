@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 
-from . import cli, session
+from . import attachments, cli, session
 from .codex_rpc import CodexRPC
 
 PORT = 17846  # Inside the coordinator's private network namespace.
@@ -68,7 +68,8 @@ def coordinator_policy(network="public", ports=None):
 
 
 class Projects:
-    def __init__(self, root, db):
+    def __init__(self, root, db, uploads=None):
+        self.uploads = uploads
         self.root = root
         self.db = db
         db.execute("CREATE TABLE IF NOT EXISTS projects "
@@ -136,7 +137,8 @@ class Projects:
         try:
             async with cli.process(self.root, policy, {}, {},
                                    ["/opt/agentwrap-bin/codex-exec-server", "--listen", "stdio://"], None,
-                                   interactive=False, stdin=PIPE, stdout=PIPE, limit=LIMIT) as proc:
+                                   interactive=False, stdin=PIPE, stdout=PIPE, limit=LIMIT,
+                                   internal_mounts=[self.uploads.project_mount(policy["id"])] if self.uploads else []) as proc:
                 async def inbound():
                     async for frame in ws:
                         if not isinstance(frame, str) or "\n" in frame or "\r" in frame:
@@ -332,6 +334,7 @@ def auth_contents(path):
 async def running(root, auth=None, *, network="public", ports=None):
     try:
         from websockets.asyncio.server import unix_serve
+        from websockets.exceptions import InvalidMessage
     except ImportError:
         raise ValueError("the hub needs websockets; install agentwrap with its package dependencies") from None
     base = setup(root)
@@ -345,7 +348,9 @@ async def running(root, auth=None, *, network="public", ports=None):
         except BlockingIOError:
             raise ValueError("hub is already running") from None
         db = stack.enter_context(closing(sqlite3.connect(base / "projects.sqlite")))
-        projects = Projects(root, db)
+        binary = attachments.server_binary()
+        uploads = attachments.Store(base) if binary else None
+        projects = Projects(root, db, uploads)
         temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="agentwrap-hub-", dir="/tmp")))
         bridge = temp / f"port-{PORT}.sock"
         server = await unix_serve(projects.relay_worker, str(bridge), max_size=LIMIT, compression=None)
@@ -365,17 +370,30 @@ async def running(root, auth=None, *, network="public", ports=None):
         session.private_dir(transport)
         inside = native_socket_dir()
         migrate_pairing(base)
+        command = ["codex", "app-server"]
+        coordinator_env = {"CODEX_EXEC_SERVER_URL": "none"}
+        sockets = [bridge]
+        mounts = [(transport, inside, True)]
+        if uploads:
+            upload_socket = temp / "attachments.sock"
+            upload_server = await asyncio.start_unix_server(uploads.client, path=upload_socket)
+            await stack.enter_async_context(upload_server)
+            sockets.append(upload_socket)
+            program = cli.INSIDE + "/codex-app-server"
+            mounts.extend([(binary, program, False), (uploads.published, attachments.MOUNT, False)])
+            coordinator_env["AGENTWRAP_NATIVE_ATTACHMENTS"] = "1"
+            command = [program]
         proc = await stack.enter_async_context(cli.process(
-            root, coordinator_policy(network, ports), {"CODEX_EXEC_SERVER_URL": "none"}, {},
-            ["codex", "app-server", "--listen", f"unix://{inside}/app.sock"], None,
-            interactive=False, peer_view=False, extra_sockets=[bridge], home_files=files,
-            internal_mounts=[(transport, inside, True)], stdin=asyncio.subprocess.DEVNULL))
+            root, coordinator_policy(network, ports), coordinator_env, {},
+            [*command, "--listen", f"unix://{inside}/app.sock"], None,
+            interactive=False, peer_view=False, extra_sockets=sockets, home_files=files,
+            internal_mounts=mounts, stdin=asyncio.subprocess.DEVNULL))
         async with asyncio.timeout(25):
             while proc.returncode is None:
                 try:
                     socket = await native_connection(base)
                     break
-                except (FileNotFoundError, ConnectionRefusedError):
+                except (FileNotFoundError, ConnectionRefusedError, InvalidMessage):
                     await asyncio.sleep(.05)
             else:
                 raise ValueError(f"Codex app server exited with status {proc.returncode}")

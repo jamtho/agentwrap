@@ -12,13 +12,21 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch as patch_object
+from uuid import uuid4
 
-from agentwrap import hub
+from agentwrap import attachments, hub
+from agentwrap.codex_rpc import RpcError
 from test_codex_session import FixtureProvider, answer
 
 
 @unittest.skipUnless(os.environ.get("AGENTWRAP_CODEX_TESTS") == "1", "requires standalone Codex CLI")
 class HubTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        binary = os.environ.get("AGENTWRAP_TEST_ATTACHMENT_SERVER")
+        if binary:
+            self.enterContext(patch_object("agentwrap.attachments.server_binary", return_value=Path(binary).resolve()))
+
     async def test_pairing_uses_private_login_and_stable_installation(self):
         class PairingBackend(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -103,7 +111,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(child.returncode, 0, err.decode())
                 return out.decode().strip() if args[0] != "list" else json.loads(out)
 
-            async def turn(p, tid, items):
+            async def turn(p, tid, items, *, inputs=None):
                 end = asyncio.get_running_loop().create_future()
                 notify = p.rpc.notify
                 def observe(method, params):
@@ -113,7 +121,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 p.rpc.notify = observe
                 provider.script.extend([*items, answer("msg_answer", "Done.")])
                 try:
-                    await p.rpc.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": "Test."}]})
+                    await p.rpc.call("turn/start", {"threadId": tid, "input": inputs or [{"type": "text", "text": "Test."}]})
                     completed = await asyncio.wait_for(end, 30)
                     self.assertEqual(completed["status"], "completed", completed.get("error"))
                     self.assertEqual(provider.requests_served, len(provider.script))
@@ -173,6 +181,46 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 for name in dirs:
                     await check(p, name, ids[name], "first-" + name)
 
+                if p.uploads:
+                    # Reproduce Desktop's plus-button and pasted-text RPCs before a turn has a thread id.
+                    folder = attachments.ROOT / str(uuid4())
+                    file = str(folder / "Mac notes ✓.txt")
+                    paste = str(folder / "pasted-text.txt")
+                    registry = str(attachments.ROOT / "pasted-text-attachments.json")
+                    with self.assertRaisesRegex(RpcError, "ENOENT"):
+                        await p.rpc.call("fs/readFile", {"path": registry})
+                    await p.rpc.call("fs/createDirectory", {"path": str(folder), "recursive": True})
+                    for path, data in [(file, b"Mac file bytes"), (paste, b"Clipboard bytes"), (registry, b"{}")]:
+                        payload = {"dataBase64": base64.b64encode(data).decode()}
+                        await p.rpc.call("fs/writeFile", {"path": path, **payload})
+                        self.assertEqual(await p.rpc.call("fs/readFile", {"path": path}), payload)
+                    with self.assertRaisesRegex(RpcError, "local filesystem is not configured"):
+                        await p.rpc.call("fs/readFile", {"path": "/home/agent/.codex/auth.json"})
+                    published = f"{attachments.MOUNT}/amber/{folder.name}"
+                    prompt = f"# Files mentioned by the user:\n## notes: {file}\n# Files pasted by the user:\n{paste}\n"
+                    await turn(p, ids["amber"], [shell(
+                        f'cat "{published}/Mac notes ✓.txt" "{published}/pasted-text.txt" > got-upload && '
+                        f'! touch "{published}/read-only" && echo yes > read-only-check')],
+                        inputs=[{"type": "text", "text": prompt}])
+                    self.assertEqual((dirs["amber"] / "got-upload").read_bytes(), b"Mac file bytesClipboard bytes")
+                    self.assertTrue((dirs["amber"] / "read-only-check").exists())
+                    chat = await p.rpc.call("thread/read", {"threadId": ids["amber"], "includeTurns": True})
+                    self.assertIn(f"{published}/Mac notes ✓.txt", json.dumps(chat, ensure_ascii=False))
+                    await turn(p, ids["blue"], [shell(f'test ! -e "{published}" && touch private-upload-check')])
+                    self.assertTrue((dirs["blue"] / "private-upload-check").exists())
+                    picture = str(folder / "Clipboard.png")
+                    await p.rpc.call("fs/writeFile", {"path": picture, "dataBase64":
+                        "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAH0lEQVR4nGNgVXhHFcQwatCoQaMGjRo0atCoQQNvEAC/hWrfE75cPgAAAABJRU5ErkJggg=="})
+                    provider.recorded = []
+                    await turn(p, ids["amber"], [], inputs=[{"type": "text", "text": "Check the screenshot."},
+                                                           {"type": "localImage", "path": picture}])
+                    self.assertTrue(any(part.get("type") == "input_image" and part.get("image_url", "").startswith("data:")
+                                        for request in provider.recorded for message in request["input"]
+                                        for part in (message.get("content") or []) if isinstance(part, dict)))
+                    del provider.recorded
+                    # Desktop can clean its staging path when the composer releases the paste.
+                    await p.rpc.call("fs/remove", {"path": paste, "force": True})
+
                 await client("stop", "amber")
                 self.assertEqual((await client("list", "--json"))[0]["status"], "stopped")
                 credential = Path(temp, "project-token")
@@ -211,6 +259,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({row["name"]: row["thread"] for row in rows if row["status"] == "ready"}, ids)
                 for name in dirs:
                     await check(p, name, ids[name], "restart-" + name)
+
+                if p.uploads:
+                    await turn(p, ids["amber"], [shell(f'cat "{published}/pasted-text.txt" > resumed-upload')])
+                    self.assertEqual((dirs["amber"] / "resumed-upload").read_bytes(), b"Clipboard bytes")
 
             # A replaced grant must leave Amber without tools even when the phone
             # resumes its original thread, while Blue remains usable.
