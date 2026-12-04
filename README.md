@@ -77,10 +77,14 @@ Each named OpenCode project runs its own native service in its own network names
 
 ### OpenCode and Claude on a phone
 
-- **OpenCode.** In an interactive terminal, run `agentwrap hub pair inkling --remote` and confirm OpenCode's prompt to expose this project's service through OpenTunnel. This requires `--network public`. The link is a one-time credential. A plain `agentwrap hub pair inkling` issues a local link inside the sandbox. We verified local pairing-link generation. The phone-to-tunnel connection still needs a device test. [OpenCode web client](https://opencode.ai/docs/cli/web)
+- **OpenCode.** In an interactive terminal, run `agentwrap hub pair inkling --remote` and confirm OpenCode's prompt to expose this project's service through OpenTunnel. This requires `--network public`. The link is a one-time credential. A plain `agentwrap hub pair inkling` issues a local link inside the sandbox. Android pairing and model replies worked over OpenTunnel in the phone trial. [OpenCode web client](https://opencode.ai/docs/cli/web)
 - **Claude Code.** Run `agentwrap run claude --name review --rw . --private --network public`. Agentwrap starts Claude with `--remote-control review` inside a project-specific tmux server. Complete Claude's sign-in and trust prompts. Enable `/remote-control` if needed after signing in, then open the session in the Claude app using the same eligible account. Use **Ctrl-b d** to detach locally and `agentwrap resume review` to reattach. Its auth and configuration live in `~/agents/review/.provider/claude`, and project transcripts live in the session home's `.claude/projects`. We verified the native onboarding terminal. Signed-in phone delivery still needs a device test. [Claude Remote Control](https://code.claude.com/docs/en/remote-control)
 
 Systemd starts each named service on first use and enables it for subsequent user-manager starts. `agentwrap hub stop NAME` stops and disables a managed OpenCode or Claude project. A later interactive resume starts it again. `hub list --family opencode --json` and `hub list --family claude --json` include each service's unit name for use with `journalctl --user -u UNIT`.
+
+For the tailnet-only setup used by the AIS research chat, the worked example includes the read-only MinIO policy, DuckDB environment, systemd listener, terminal and phone shortcuts, and verification commands. [Reproduce the AIS research setup](examples/ais-research/README.md)
+
+The experimental Amber/Blue OpenCode gateway presented two isolated workers under one phone pairing. It authenticated at one endpoint, listed both sessions, routed requests by native session ID, and combined worker event streams. Android expects the active-session response to be keyed by session ID and sends its end-of-turn wait to the session’s worker. The shipped OpenCode launcher still pairs one native service per project.
 
 ### One Codex host on your phone
 
